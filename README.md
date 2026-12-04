@@ -5,6 +5,11 @@ SPDX-License-Identifier: GPL-3.0-only
 
 # Onboard Robot Control
 
+This source snapshot contains the Linux MuJoCo control provider, its Rust SDK,
+and the board service implementations. The Linux release targets simulation.
+[Onboard](https://github.com/mimicverse/onboard) provides the operator console,
+simulation launcher and installation package.
+
 The SDK provides a Unix socket client and a Rust policy port. The managed host
 serves Fleet and G474 devices from independent, typed assembly profiles. Onboard
 supplies the installed profiles, including the run binding. Core owns the
@@ -25,7 +30,7 @@ A claim for the replacement binding has its own original-number namespace.
 | --- | --- |
 | A local controller | `Client::call` submits Acquire, Submit, Query and Release on one authenticated connection. Operation numbers are scoped by the configured source identity and operation kind. |
 | Assembly | The managed `run` and `run_gimbal` call `Core::open_with` and `Core::open_gimbal` respectively. Fleet startup checks configured joints against the actual fleet and narrows hardware limits. Assembly supplies permissions, the policy factory, and timing budgets. The reference Core takes its stop and fence capability from the packaged fleet. |
-| Core | The active grant fences ordinary writes. SQLite records original requests and outcomes. Before device submission it records the device generation and request number. The Hardware Backend owns the physical writer and its per-axis receipts. |
+| Core | The active grant fences ordinary writes. SQLite records original requests and outcomes. Before device submission it records the device generation and request number. The selected device driver owns the physical writer and its per-axis receipts. |
 | S0 policy | `ControlPolicy::evaluate` receives a qualified batch and returns candidate joint positions. Core checks scope, limits, generation and cutoff before submitting with the original transaction and deadline. |
 
 The local wire format uses a big-endian 32-bit frame length, version byte 1
@@ -136,11 +141,22 @@ it with the control service stopped, using
 
 ## Linux simulation provider
 
-Build the independent simulation service with the deployment's Linux x86-64
-CPython 3.12, the published Control SDK archive matching this workspace, and the
-wheelhouse for the checked-in Python requirement lock:
+Use a clean Git checkout on x86-64 Linux, the pinned Rust toolchain, CPython 3.12
+with its shared library, and GNU binutils. Set `CPYTHON` to the interpreter,
+`CARGO_TARGET` to a new build directory and `OUTPUT` to an unused path.
+
+Set `CONTROL_SDK` to the matching
+[SDK archive in Onboard](https://github.com/mimicverse/onboard/blob/39e61e0efb814f0ff6892fb0d8542b79bb639abd/build/inputs/onboard-robot-control-sdk-0.1.0.crate)
+(SHA-256 `134a381dcdc34453bda122c1f79b780609408996dcc96c23e6a9216237b94ac3`).
+Set `WHEELHOUSE` to the directory containing the three wheels in the
+[Python lock](simulation/mujoco/requirements-linux-x86_64-cp312.txt). The
+matching Linux distribution supplies the Actuator Model 1.3.1 wheel. MuJoCo
+Core and NumPy are also available from PyPI. To populate the Cargo cache
+before the offline build, run the first two commands with registry access.
 
 ```sh
+ci/prepare.sh --all
+cargo fetch --locked --manifest-path simulation/control/Cargo.toml
 python3 ci/build_simulation.py --python "$CPYTHON" --control-sdk "$CONTROL_SDK" \
   --wheelhouse "$WHEELHOUSE" --target-dir "$CARGO_TARGET" --destination "$OUTPUT"
 (cd "$OUTPUT" && sha256sum --check SHA256SUMS)
@@ -155,7 +171,9 @@ profiles, and the CPython library at launch.
 
 ## Reproduce the first software slice
 
-Install the Rust toolchain in `rust-toolchain.toml` and Python 3.12+, then run:
+Use a clean Linux checkout with the toolchain in `rust-toolchain.toml`,
+Python 3.12+, a C compiler and permission to create user and mount namespaces
+with `unshare`. Run the component checks from the repository root.
 
 ```sh
 ci/check.sh
@@ -167,7 +185,7 @@ directory. Source crates go to `target/package/`. The native Operator used
 by the checks goes to `target/verification/onboard-robot-control-operator`.
 A successful check replaces both generated directories. The
 client and teaching policy depend only on the packaged Robot Control SDK.
-The test assembly uses the packaged Core, managed host, policies and Hardware Backend.
+The test assembly uses the packaged Core, managed host and policies with this repository's HD1910 driver.
 Two configurations drive a PTY through the production Unix socket. The check
 compares actual device writes for hold, position and torque off, replays original
 operations and verifies an already-satisfied target, conflicting operation
@@ -223,7 +241,7 @@ the device confirms that slot. A Core-generated hold has no policy action.
 The external fixtures replay both fragment result orders, late suffixes and an
 original reference retransmission. The prefix replay checks the same adopted
 transaction with unchanged, missing, expired and qualified physical evidence.
-Both observe selected positions and protection on the packaged backend's PTY.
+Both observe selected positions and protection on the HD1910 driver's PTY.
 Each pending evaluation owns a preallocated result slot. Core timestamps each
 fragment as it accepts it into that slot. The tracking thread can collect an
 accepted fragment while another worker is publishing. It considers the
@@ -280,7 +298,7 @@ prepares and warms its inference tensors, and projects the qualified feedback
 into the versioned actor layout. `QueryMode` returns the digest computed from
 the actual selected file to a source that can use the assembled mode.
 See the [Walk model contract](docs/walk-model.md) and
-[M3.2 input identities](docs/m32-inputs.md). The [historical latency baseline](docs/performance-baseline.md) identifies the fixed measurement and runner.
+[M3.2 input identities](docs/m32-inputs.md). The [historical latency baseline](docs/performance-baseline.md) describes the earlier PTY measurement.
 
 ## Reproduce the ARM64 software packages
 
@@ -322,17 +340,13 @@ adoption when no writer or durable evidence remains. Queries stay pending
 while the slot writer drains, including after physical handoff. The first-release
 ledger uses schema version 1.
 
-The initial regression inputs are Agent `cf1243fcb6da37f20b4009f9cd932d68116aae64`
-(manual hold, full-precision limits and observed stop), Motion
-`b80c25c0061c4e7ef1aa85abcd24a7e7812afbef` (old-generation fencing), and
-Teleop `e5fbde30c4400b69706e1acae5110d8487121699` (late and missing input).
-The M3.2 first release covers gimbal following, teaching playback, Bipedal Walk,
-Quadrupedal Walk, Bipedal to Quadrupedal Transition, and Quadrupedal to Bipedal
-Transition.
+The four locomotion modes cover bipedal walking, quadrupedal walking and
+transitions in both directions. Gimbal following and teaching playback are
+additional SDK capabilities.
 The machine assembly owns the selected policy artifacts, calibrated resource
 maps, approved protection and timing budgets. Each mode requires software and
 device evidence. The external fixture exercises joint-reference tracking.
-Hardware qualification belongs to M3.2 acceptance.
+Board qualification requires a separate hardware run.
 
 The locked build and test closures are checked in a ROS-free acceptance environment.
 The SDK, Core, PTY fixtures and release process use native M3 interfaces. Machine-side

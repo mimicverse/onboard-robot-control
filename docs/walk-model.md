@@ -50,8 +50,6 @@ The policy computes the absolute target as `raw * action_scale + action_offset`.
 It applies any named `position_target_limits_rad` from the model before
 returning the targets in fleet order. Core separately enforces the physical
 joint limits, time, authorization and evidence of the run binding.
-[Training contract](https://github.com/mimicverse/loco-mg-rl/blob/e20a874cc21a039b5f18b7add800428635a313a6/src/mjlab_mimic/robot/mg_policy.py#L23-L64)
-· [Training target projection](https://github.com/mimicverse/loco-mg-rl/blob/e20a874cc21a039b5f18b7add800428635a313a6/src/mjlab_mimic/robot/mg_policy.py#L137-L176)
 
 Onboard passes `Joint` mappings in the calibrated fleet feedback order and selects
 `LocomotionReference::Walk` through the managed Runtime. Its policy state factory calls
@@ -210,20 +208,22 @@ slots and yields `WalkPlanUnconfirmed` on restart.
 Use body measurements from this binding and boot at or before the grid end
 and no later than the recorded close boundary when qualifying motion.
 
-## 单动作手动运动
+## Manual locomotion
 
-已验证端姿控制的仿真配置可在 `control.device` 启用
-`locomotion_session: true`。Skill 用同一条受信连接提交
-`AcquireManualLocomotion`，`modes` 只传本次选中的一个 Walk 或 Transition，
-并使用原 20 ms 周期。一次 `HoldAndEnable` 成功后才能提交运动。
+A simulation profile can enable `locomotion_session: true` in `control.device`.
+The Skill Runtime requests one Walk or Transition with `AcquireManualLocomotion`
+and starts it after `HoldAndEnable` succeeds. The control period is 20 ms.
 
-Walk 通过原 grant 的 `WalkVelocity` 更新三个速度分量。Stop 和 X 将三分量
-归零，采用后保持支撑，后续速度可以在该 Run 恢复。转姿通过一次
-`SelectTransition` 运行所选轨迹，采用末段后持续保持。用原 Acquire
-号码查询实际采用与支撑状态。故障、连接断开和授权截止沿原写者保护路径处理，
-停稳后可按原号查询交还。显式 Cancel skill 用新 Release 原号和
-`CancelLocomotion(grant)` 请求取消。仿真同代确认交还后按这个显式请求回支撑，
-保护停稳和普通 Release 保留最后的真实姿态。
+For a Walk, `WalkVelocity` updates the forward, lateral and yaw velocities on
+the same grant. Stop or X sets all three to zero. A later input can resume that
+Walk. A Transition uses one `SelectTransition` operation and continues its
+terminal control after the final target is adopted. Query the original Acquire
+for control status and use measured feedback to check the physical pose.
+
+Cancel skill requests `CancelLocomotion(grant)` with a new Release number.
+In simulation, confirmed handback on the same generation returns the robot to
+its support position. Automatic protection and ordinary Release preserve the
+last physical pose.
 
 ## Finite posture transitions
 

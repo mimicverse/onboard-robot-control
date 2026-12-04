@@ -5,20 +5,20 @@ SPDX-License-Identifier: GPL-3.0-only
 
 # Managed Robot Control process
 
-Onboard builds and installs the `onboard-robot-control-runtime` executable and
-passes the effective configuration from its verified profile. The provider
+Robot Control builds the `robot-control` Fleet service and the `gimbal-control`
+service. Onboard installs them and supplies the verified profile. The provider
 opens the configured fleet and ledger, verifies the typed Run Binding with
 Core, and serves separate sockets for direct control, Skill Execution,
 management and observations. The provider supports discrete calibrated position
 control and tracking modes supplied by the assembly.
 
 ```sh
-onboard-robot-control-runtime check-config --config "$CONTROL_CONFIG"
-onboard-robot-control-runtime serve --config "$CONTROL_CONFIG"
-onboard-robot-control-runtime serve --config "$CONTROL_CONFIG" --settlement-only
-onboard-robot-control-runtime status --config "$CONTROL_CONFIG"
-onboard-robot-control-runtime drain --config "$CONTROL_CONFIG"
-onboard-robot-control-runtime revoke-observation --config "$CONTROL_CONFIG" "$OBSERVATION_SOCKET"
+robot-control check-config --config "$CONTROL_CONFIG"
+robot-control serve --config "$CONTROL_CONFIG"
+robot-control serve --config "$CONTROL_CONFIG" --settlement-only
+robot-control status --config "$CONTROL_CONFIG"
+robot-control drain --config "$CONTROL_CONFIG"
+robot-control revoke-observation --config "$CONTROL_CONFIG" "$OBSERVATION_SOCKET"
 ```
 
 Use `--settlement-only` when starting a provider to settle a previous
@@ -73,7 +73,7 @@ The configuration has the following required sections.
 | `runtime_directory`, `persistent_directory` and `ledger` | The service's socket and lock directory, the distinct durable directory, and the ledger file in that durable directory. Existing ledger and sidecar files must be regular, unaliased files. |
 | `supervisor_uid` | Unix identity allowed to use the management endpoint. |
 | Process budgets | `startup_budget`, `local_io_budget`, `shutdown_check_period` and `max_connections_per_endpoint`. |
-| `hardware` | The required, typed device input for the assembled host. Fleet supplies `handoff_bound`, `receipt_capacity` and `buses`. Each bus supplies `endpoint`, `baud`, `transfer_timeout`, `read_groups` and `write_profile`. Groups supply `reply_bound` and ordered `motors`. Each motor supplies `id`, `joint`, `raw_zero`, `direction`, `calibrated_limits_rad`, `control_limits_rad`, `max_current_counts` and `max_speed_counts`. The write profile supplies `adoption_bound` and `revoke_readback_bound`. The Hardware Interface backend qualifies the fixed device register recipe. |
+| `hardware` | The required, typed device input for the assembled host. Fleet supplies `handoff_bound`, `receipt_capacity` and `buses`. Each bus supplies `endpoint`, `baud`, `transfer_timeout`, `read_groups` and `write_profile`. Groups supply `reply_bound` and ordered `motors`. Each motor supplies `id`, `joint`, `raw_zero`, `direction`, `calibrated_limits_rad`, `control_limits_rad`, `max_current_counts` and `max_speed_counts`. The write profile supplies `adoption_bound` and `revoke_readback_bound`. The HD1910 driver in this repository qualifies the device register operations. |
 | `control` | `identity`, `valid_for`, `reclaim_after`, `sources`, `modes`, `device`, `observation_readers`, `max_grant` and `protection_budget`. Sources supply `uid`, `identity`, `generation`, `role` and allowed `modes`. Roles are `independent` and `skill_runtime`. |
 
 The managed binding stays available for the life of the service. Its
@@ -304,9 +304,9 @@ of this interface.
 Run `ci/check.sh` from the fixed checkout to produce the Robot Control SDK,
 Core and managed host source archives. The managed host
 `onboard-robot-control-runtime` uses the Hardware Interface SDK and the
-same-layer Core and SDK. Onboard builds the separate service executable by
-linking the managed host and its chosen Hardware Backend in its locked
-composition.
+same-layer Core and SDK. The [Fleet executable](../board-control/src/main.rs) links the managed host to
+the HD1910 driver. The [G474 executable](../gimbal-control/src/main.rs)
+links the independent gimbal driver.
 
 ```rust,ignore
 fn main() -> std::io::Result<()> {
@@ -447,12 +447,12 @@ Use `run_gimbal` for an independent assembled G474 control service. Its
 profile provides the G474 type in `hardware`, separate sockets and ledger,
 and only gimbal modes. The board assembly supplies the
 USB endpoint, identity, firmware, watchdog and receipt capacity and prepares
-the HWI backend with `describe`. Startup does not negotiate a writer.
+the G474 driver with `describe`. Startup does not negotiate a writer.
 `control.device.resource` names the single authorized scope of the process.
 Each gimbal mode supplies `name`, `priority`, `preempts` and a `scope` with
 inclusive `yaw_deg` and `pitch_deg` ranges, `service_period`, `status_budget`
 and `command_budget`.
-The period and status budget must sum to less than the HWI service window.
+The period and status budget must sum to less than the G474 service window.
 The command budget must exceed the verified motion start margin.
 The gimbal binding's existing `max_grant` and `protection_budget` govern
 its lease and STOP settlement.
@@ -468,7 +468,7 @@ hardware session starts uncalibrated. Query the original submission for
 STOP or unresolved handoff. Gimbal feedback carries the firmware status
 and the qualified yaw, pitch and yaw velocity on the separate observation
 socket. The service loop schedules the existing device owner at the due
-time reported by HWI and caps status reads at its absolute renewal cutoff.
+time reported by the driver and caps status reads at its absolute renewal cutoff.
 If that cutoff is missed, the loop closes the grant after the current
 device owner confirms it still applies.
 
@@ -488,7 +488,7 @@ is published. Its joint centre comes from the
 loaded model's HOME in the verified fleet layout. The assembly supplies the
 projected-gravity centre and allowed gravity, joint and angular-speed errors.
 The Core uses the same policy qualification during Acquire and on the
-stopped device batch used for HoldAndEnable. The final HWI admission also
+stopped device batch used for HoldAndEnable. The device driver also
 checks the same authorization and the freshness of the captured body evidence.
 
 The original bounded plan disposition becomes queryable after its slot

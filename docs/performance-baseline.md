@@ -5,29 +5,10 @@ SPDX-License-Identifier: GPL-3.0-only
 
 # Robot Control release-mode software latency baseline
 
-**Source:** 67d7b36556866e904648c89cbdbe21591bc5ae72. The release build uses Rust 1.93.1 and the
-external consumer lockfile. Both Robot Control crates were packaged independently from the fixed
-source. The consumer installed those archives and the pinned Hardware Interface SDK and HD1910
-backend crates. Product code has no timing hooks.
-
-## Reproduce
-
-The fixed [measurement tree](https://github.com/mimicverse/onboard-robot-control/tree/9972951ccd85bbbdd7a89e53aa6ea48187088194/ci/performance/baseline) contains the runner, inputs and published summary. Checkout that commit as the runner worktree before running the command below. The input repository supplied to the runner must contain the pinned measurement source.
-
-Choose a new directory on local ext4 or the same filesystem. Install the pinned toolchain, cached
-Cargo dependencies, ALSA development package and Python. Include the Cargo executable in PATH.
-The production grant in this particular fixture is 90 seconds. Use 1,500 samples for parity.
-
-```sh
-ci/performance/baseline/run.sh /path/to/onboard-robot-control 67d7b36556866e904648c89cbdbe21591bc5ae72 /path/to/new-results 1500
-```
-
-The process writes the two raw sample sets, raw policy intervals, monotonic-window durations,
-Linux process CPU ticks, registers and request frames observed on the PTY, and a summary with
-nearest-rank p50, p99, p99.9 and maximum. A 1,500-observation p99.9 is the second-largest value.
-Fixtures set all calibration, observations, scheduling and timing budgets. The 10 ms schedule is
-a synthetic lab target. Device commands carry an independent 2 s deadline from the planned
-submission instant so that ordinary latency and lateness are both visible.
+This historical software benchmark used Rust 1.93.1, an earlier HD1910
+backend and a synthetic 10 ms schedule. The benchmark runner and results
+belong to that earlier experiment. The current source tree includes the
+[component verification suite](../ci/check.sh).
 
 ## What was measured
 
@@ -58,11 +39,3 @@ and submit loops, from Linux process accounting, 100 ticks/s on this machine. Th
 and setup/teardown are excluded. CPU percent is a fraction of one logical CPU. The two loads ran
 in sequence on a shared Intel Core Ultra 7 356H x86-64 host. These samples do not establish a
 hardware worst-case bound or a causal performance difference.
-
-The historical tree contains `summary.json`. A rerun writes its own `serial/` and `concurrent/` raw sample directories. SDK SHA-256 is
-`93ba703a6f559095b3b279cb4bb763b4cba58792bf3e944f2e63ed8d816b9e21`; Core SHA-256 is
-`35614874185f87f2f39f6af09953aacd954c8b1b5b70cb86de5f46f155439e3d`. The approved
-Hardware SDK and backend hashes are recorded in the source README and checked on packaging.
-
-The standalone runner uses a private compiler temporary directory inside the selected output so
-the bundled SQLite release build has space even when the host /tmp user quota is exhausted.
