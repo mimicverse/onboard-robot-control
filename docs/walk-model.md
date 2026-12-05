@@ -146,18 +146,29 @@ Velocity Walk uses the unprojected actor output as action history.
 Both transitions encode the final projected joint target in the actor's action
 frame. Core accepts history only when the corresponding device transaction
 confirms adoption. Core and the hardware backend independently qualify the
-device target.
+device target. If a walk prepares its home pose, the initiating request has an
+original adoption receipt while the status is `AwaitingMotion`. Speed updates
+are available once the actor starts. Cancelling the skill remains available
+throughout preparation. A policy with home-pose preparation needs a manual
+locomotion grant. Finite Walk commands use a policy configured without this
+preparation.
 
-An assembly can bind a terminal segment with `LocomotionPolicy::bind_terminal` using
-the source mode's configured grid and the receiving mode's loaded policy.
-Bind calibrated goal ranges on both policies first. The terminal segment of a
-velocity plan uses the last configured number of slots when the admitted plan
-has a long enough final zero-velocity segment after motion. A transition
-uses the original grid elapsed time and the model's qualified tail.
-The same evaluator combines the measured position with the receiver's entry
-pose and qualifies the resulting target against the shared range.
-After a manual Descent publishes its terminal adoption, its phase-one actor
-continues to produce feedback-based targets within the qualified goal ranges.
+Select the terminal rule with `terminal.kind`. For `fixed_pose`, bind the
+source grid and the loaded receiver with `LocomotionPolicy::bind_terminal`.
+Bind the calibrated goal ranges on both policies first. A finite velocity
+plan uses the last configured slots of a sufficiently long zero-velocity
+segment. A finite posture transition uses its model's qualified tail.
+The evaluator uses the measured position to approach the receiver's entry
+pose within the shared joint bounds.
+
+Manual transitions can use `endpoint_hold` or `receiver_handoff`. The
+Bipedal to Quadrupedal Transition uses `endpoint_hold` to keep its policy
+running at the endpoint. The Quadrupedal to Bipedal Transition uses
+`receiver_handoff` to blend into zero-command Bipedal Walk and keep that
+policy active. The ordered
+policy state supplies the current stage. The selected command carries its
+actuation and transition status, and Core publishes completion only after
+the original device receipt confirms adoption.
 
 Use the existing audited `ControlPolicy` interface when the model uses a
 different observation or action contract.

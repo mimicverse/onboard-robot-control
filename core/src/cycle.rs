@@ -16,8 +16,8 @@ use super::{
 };
 use onboard_hardware_sdk::joint::{FleetControl, FleetReceipt};
 use onboard_robot_control_sdk::{
-    BodyVelocity, Command, DeviceTransaction, ManualLocomotionPhase, Outcome, Request, WalkEnd,
-    WalkGrid,
+    ActuationPhase, BodyVelocity, Command, DeviceTransaction, ManualLocomotionPhase, Outcome,
+    Request, StepControl, TransitionProgress, WalkEnd, WalkGrid,
 };
 use std::{
     io,
@@ -30,6 +30,7 @@ enum SlotResult {
     Original {
         receipt: FleetReceipt,
         confirmed: bool,
+        control: StepControl,
     },
     Skipped(&'static str),
     Failed(&'static str, io::Error),
@@ -91,6 +92,7 @@ struct ManualMotion {
     offset: u32,
     observation: u64,
     completed: bool,
+    preparing_walk: bool,
     last_velocity: BodyVelocity,
     target: Option<(Option<BodyVelocity>, Arc<Target>)>,
 }
@@ -108,6 +110,7 @@ impl ManualMotion {
         period: Duration,
         slots: u32,
         commanded_velocity: Option<BodyVelocity>,
+        feedback_transition: bool,
     ) -> Candidate {
         if self
             .target
@@ -123,7 +126,9 @@ impl ManualMotion {
         let (elapsed, remaining) = if commanded_velocity.is_some() {
             (Duration::ZERO, 1)
         } else {
-            let offset = if self.completed {
+            let offset = if feedback_transition {
+                self.offset
+            } else if self.completed {
                 slots
             } else {
                 self.offset.min(slots - 1)
@@ -167,10 +172,17 @@ fn manual_walk_keeps_the_walk_reference_at_zero() {
         offset: 0,
         observation: 7,
         completed: false,
+        preparing_walk: false,
         last_velocity: ZERO_VELOCITY,
         target: None,
     };
-    let candidate = motion.candidate(deadline, Duration::from_millis(20), 80, Some(ZERO_VELOCITY));
+    let candidate = motion.candidate(
+        deadline,
+        Duration::from_millis(20),
+        80,
+        Some(ZERO_VELOCITY),
+        false,
+    );
     assert_eq!(candidate.observation, 7);
     assert!(matches!(&*candidate.target, Target::Walk(velocity) if *velocity == ZERO_VELOCITY));
 }
@@ -216,6 +228,9 @@ impl<B: FleetControl + Send + 'static> Core<B> {
                 ));
             }
             let mode = self.binding.config.modes[owner.mode].tracking().unwrap();
+            if mode.policy.evaluator.requires_manual_grid() {
+                return Err(invalid("policy requires a manual locomotion grant"));
+            }
             let (sequence, count, target) = match (command, &mode.policy.input) {
                 (
                     Command::Reference {
@@ -673,6 +688,7 @@ impl<B: FleetControl + Send + 'static> Core<B> {
         let slots = stream.manual_slots().unwrap().get();
         let tracker = &mut trackers[0];
         let mode = self.binding.config.modes[owner.mode].tracking().unwrap();
+        let feedback_transition = mode.policy.evaluator.feedback_transition();
         let (attach, mut events) =
             cycle_queue::bounded::<ManualEvent>(NonZeroUsize::new(3).unwrap());
         let (retire, committed) = mpsc::sync_channel(3);
@@ -765,6 +781,8 @@ impl<B: FleetControl + Send + 'static> Core<B> {
                     Some("motion request expired before a cycle could adopt it")
                 } else if request.action == ManualAction::Transition && active.is_some() {
                     Some("the selected transition has already started")
+                } else if active.as_ref().is_some_and(|motion| motion.preparing_walk) {
+                    Some("walk velocity can change after home pose preparation")
                 } else {
                     None
                 };
@@ -789,6 +807,7 @@ impl<B: FleetControl + Send + 'static> Core<B> {
                         offset: 0,
                         observation: previous.as_ref().map_or(0, |motion| motion.observation),
                         completed: false,
+                        preparing_walk: false,
                         last_velocity: previous
                             .as_ref()
                             .map_or(ZERO_VELOCITY, |motion| motion.last_velocity),
@@ -850,14 +869,21 @@ impl<B: FleetControl + Send + 'static> Core<B> {
                     break Some(at);
                 }
             };
-            let mut candidate = motion.candidate(deadline, stream.period(), slots, velocity);
+            let mut candidate = motion.candidate(
+                deadline,
+                stream.period(),
+                slots,
+                velocity,
+                feedback_transition,
+            );
             candidate.entry = index == 0;
             let result = self.cycle(tracker, owner, owner.mode, &candidate, transaction, end);
-            let receipt = match result {
+            let (receipt, control) = match result {
                 SlotResult::Original {
                     receipt,
                     confirmed: true,
-                } => receipt,
+                    control,
+                } => (receipt, control),
                 SlotResult::Original { receipt, .. } if !motion.completed => {
                     let observed = self
                         .receipt(transaction, &receipt, &owner.scope)
@@ -907,6 +933,13 @@ impl<B: FleetControl + Send + 'static> Core<B> {
                     break Some(Instant::now().min(deadline));
                 }
             };
+            let velocity = velocity.map(|command| {
+                if control.preparing_walk {
+                    ZERO_VELOCITY
+                } else {
+                    command
+                }
+            });
             let adoption = ManualAdoption {
                 number: motion.request.number,
                 transaction,
@@ -922,13 +955,25 @@ impl<B: FleetControl + Send + 'static> Core<B> {
             if let Some(velocity) = velocity {
                 motion.last_velocity = velocity;
             }
+            let transition_complete = match control.transition {
+                TransitionProgress::Scheduled => motion.offset >= slots,
+                TransitionProgress::InProgress => false,
+                TransitionProgress::Complete => true,
+            };
             let terminal = motion.request.action == ManualAction::Transition
-                && motion.offset >= slots
+                && transition_complete
                 && !motion.completed;
             motion.completed |= terminal;
-            motion.offset = motion.offset.saturating_add(1).min(slots);
+            motion.offset = motion.offset.saturating_add(1);
+            if !feedback_transition {
+                motion.offset = motion.offset.min(slots);
+            }
+            motion.preparing_walk = control.preparing_walk;
             let phase = match motion.request.action {
-                ManualAction::Walk(velocity) if velocity == ZERO_VELOCITY => {
+                ManualAction::Walk(_) if motion.preparing_walk => {
+                    ManualLocomotionPhase::AwaitingMotion
+                }
+                ManualAction::Walk(_) if velocity == Some(ZERO_VELOCITY) => {
                     ManualLocomotionPhase::Supporting
                 }
                 ManualAction::Walk(_) => ManualLocomotionPhase::Walking,
@@ -1122,6 +1167,32 @@ impl<B: FleetControl + Send + 'static> Core<B> {
                 return SlotResult::Failed("submission lock", io::ErrorKind::WouldBlock.into());
             }
         };
+        let feedback_transition = mode
+            .tracking()
+            .unwrap()
+            .policy
+            .evaluator
+            .feedback_transition();
+        let reported_progress = step.control.transition != TransitionProgress::Scheduled;
+        if feedback_transition != reported_progress {
+            fleet.discard_cycle(hw_tx(tx));
+            return SlotResult::Failed(
+                "policy completion",
+                invalid("Transition progress differs from the bound policy"),
+            );
+        }
+        if step.control.actuation == ActuationPhase::Receiver {
+            let prepared = self.fleet_dynamics.as_ref().map_or_else(
+                || Err(io::ErrorKind::Unsupported.into()),
+                |dynamics| {
+                    (dynamics.prepare_actuation)(&mut fleet, hw_tx(tx), end, step.control.actuation)
+                },
+            );
+            if let Err(error) = prepared {
+                fleet.discard_cycle(hw_tx(tx));
+                return SlotResult::Failed("simulation actuation", error);
+            }
+        }
         let receipt =
             match self.device_submit(&mut fleet, owner.grant, tx, end, step.command, || {
                 feedback
@@ -1136,7 +1207,20 @@ impl<B: FleetControl + Send + 'static> Core<B> {
         let confirmed = self.confirmed_receipt(tx, &receipt, &owner.scope, end);
         if confirmed {
             tracker.confirm(candidate.observation, tx, step.selection);
+            if let Some(capture) = self
+                .fleet_dynamics
+                .as_ref()
+                .and_then(|hooks| hooks.capture_confirmation)
+                && let Some(adopted_at) = receipt.axes.iter().map(|axis| axis.observed_at).max()
+                && let Ok(stamp) = self.stamp(adopted_at)
+            {
+                capture(&mut fleet, &receipt, stamp);
+            }
         }
-        SlotResult::Original { receipt, confirmed }
+        SlotResult::Original {
+            receipt,
+            confirmed,
+            control: step.control,
+        }
     }
 }

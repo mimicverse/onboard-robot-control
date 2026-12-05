@@ -43,9 +43,21 @@ pub enum FleetStopTime {
 /// Axis observations must begin during this call and finish by its deadline.
 pub type FleetStopRead<B> = fn(&mut B, Instant) -> io::Result<(joint::Batch, FleetStopTime)>;
 
-/// Isolate with the protection deadline, then verify a reset before the authorization deadline.
+/// Isolate with the protection deadline, then request authorization before resetting the world.
 /// The caller owns the Core gate; the provider must also exclude newer device writers.
-pub type FleetCancelReset<R> = fn(&R, u64, Instant, Instant, &mut bool) -> io::Result<()>;
+pub type FleetCancelReset<R> = fn(
+    &R,
+    u64,
+    Instant,
+    &mut ResetProgress,
+    &mut dyn FnMut() -> io::Result<Instant>,
+) -> io::Result<()>;
+
+/// Physical facts known by a simulation backend even when the callback fails.
+pub struct ResetProgress {
+    pub fenced: bool,
+    pub started: bool,
+}
 
 /// The latest explicit cancellation with durable handback for an assembled fleet.
 #[derive(Default)]

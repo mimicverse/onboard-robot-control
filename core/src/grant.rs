@@ -252,6 +252,8 @@ pub(super) enum Gate {
         evidence: Arc<Outcome>,
         successor: Option<Owner>,
     },
+    ResetRequired,
+    ResetReserved,
     Resetting(Resetting),
     Isolated,
 }
@@ -326,6 +328,30 @@ pub(super) struct GateState {
     pub(super) admitting: bool,
     pub(super) operations: usize,
     last_handback: Option<Handback>,
+    reset_reserved: bool,
+    reset_required: bool,
+}
+
+struct ResetReservation<'a> {
+    gate: &'a Mutex<GateState>,
+    authority_until: u64,
+    end: Instant,
+    protection_end: Instant,
+    fence_on_entry: bool,
+}
+
+impl Drop for ResetReservation<'_> {
+    fn drop(&mut self) {
+        let mut gate = self.gate.lock().unwrap();
+        gate.reset_reserved = false;
+        if matches!(gate.phase, Gate::ResetReserved) {
+            gate.phase = if gate.reset_required {
+                Gate::ResetRequired
+            } else {
+                Gate::Free
+            };
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -347,11 +373,35 @@ impl GateState {
             admitting: true,
             operations: 0,
             last_handback: None,
+            reset_reserved: false,
+            reset_required: false,
         }
     }
 
     fn close_admission(&mut self) {
         self.admitting = false;
+    }
+
+    pub(super) fn shutdown_complete(&self) -> bool {
+        (matches!(self.phase, Gate::Free) || self.can_discard_fenced_simulation())
+            && !self.admitting
+            && self.operations == 0
+    }
+
+    fn can_discard_fenced_simulation(&self) -> bool {
+        // The explicit failure is durable and no write authority remains.
+        // A stopped-read failure cannot prevent discarding this world.
+        self.reset_required
+            && matches!(
+                self.phase,
+                Gate::ResetRequired
+                    | Gate::AwaitingHandoff {
+                        fenced: true,
+                        durable: true,
+                        successor: None,
+                        ..
+                    }
+            )
     }
 }
 
@@ -383,6 +433,19 @@ pub(super) fn acquisition(request: &Request) -> Option<(&str, &str, &[String], &
     }
 }
 
+fn simulation_profile_identity(binding: &str) -> Option<&str> {
+    let (profile, world) = binding.rsplit_once('/')?;
+    let valid = !profile.is_empty()
+        && world.len() == 36
+        && world.bytes().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            14 => byte == b'4',
+            19 => matches!(byte, b'8' | b'9' | b'a' | b'b'),
+            _ => matches!(byte, b'0'..=b'9' | b'a'..=b'f'),
+        });
+    valid.then_some(profile)
+}
+
 impl<B: Device> Core<B> {
     pub(super) fn reconcile(&self, unresolved: Vec<OccupiedGrant>) -> io::Result<()> {
         let single_scope = unresolved.len() == 1;
@@ -402,10 +465,49 @@ impl<B: Device> Core<B> {
                 } => device_generation,
                 _ => None,
             };
-            let mode = self.binding.config.scope_mode(binding, mode, resources);
+            let config = &self.binding.config;
+            let same_binding = config.scope_mode(binding, mode, resources);
+            // The UUID distinguishes candidates. Only a provider can verify
+            // a newly created world before it is allowed to take possession.
+            let new_world_candidate = self.fleet_cancel_reset.is_some()
+                && binding != config.identity
+                && simulation_profile_identity(binding)
+                    .zip(simulation_profile_identity(&config.identity))
+                    .is_some_and(|(old, current)| old == current)
+                && config
+                    .scope_mode(&config.identity, mode, resources)
+                    .is_some();
+            if single_scope
+                && (same_binding.is_some() || new_world_candidate)
+                && let Some(generation) = device
+                && self.record.unconfirmed_simulation_reset(&old, generation)?
+            {
+                // The old simulation was fenced before its recorded reset.
+                // The exclusive ledger prevents overlap with its old owner.
+                let cutoff = if new_world_candidate {
+                    self.fleet_dynamics.as_ref().and_then(|hooks| {
+                        (hooks.verify_fresh_world)(&self.ordinary.lock().unwrap(), &config.identity)
+                            .ok()
+                    })
+                } else {
+                    None
+                };
+                let replaced = cutoff
+                    .map(|end| self.record.retire_simulation_occupancy(old.id, end))
+                    .transpose()?
+                    .unwrap_or(false);
+                let mut gate = self.gate.lock().unwrap();
+                gate.phase = if replaced {
+                    Gate::Free
+                } else {
+                    Gate::ResetRequired
+                };
+                gate.reset_required = !replaced;
+                continue;
+            }
             if single_scope
                 && (device.is_some() || B::RECOVER_WITHOUT_GENERATION)
-                && let Some((mode, scope)) = mode
+                && let Some((mode, scope)) = same_binding
             {
                 let owner = Owner {
                     grant: old.id,
@@ -429,7 +531,7 @@ impl<B: Device> Core<B> {
             }
             let evidence = if !single_scope {
                 "multiple unresolved grants occupy this fleet"
-            } else if mode.is_none() {
+            } else if same_binding.is_none() {
                 "original grant belongs to another run binding or physical scope"
             } else {
                 "interrupted acquisition; original device generation unavailable"
@@ -474,12 +576,18 @@ impl<B: Device> Core<B> {
         {
             let gate = self.gate.lock().unwrap();
             match gate.phase {
+                _ if !gate.admitting && gate.can_discard_fenced_simulation() => {
+                    if gate.operations != 0 {
+                        return ManagedState::Draining;
+                    }
+                }
                 Gate::Isolated | Gate::AwaitingHandoff { .. } => {
                     return ManagedState::NeedsSettlement;
                 }
                 Gate::Free if gate.admitting => return ManagedState::Standby,
+                Gate::ResetRequired if gate.admitting => return ManagedState::NeedsSettlement,
                 _ if gate.admitting => return ManagedState::Controlling,
-                Gate::Free if gate.operations == 0 => {}
+                Gate::Free | Gate::ResetRequired if gate.operations == 0 => {}
                 _ => return ManagedState::Draining,
             }
         }
@@ -489,9 +597,10 @@ impl<B: Device> Core<B> {
                 .try_lock()
                 .is_ok_and(|workers| workers.iter().all(|worker| worker.is_finished()));
         if settled
-            && self.gate.try_lock().is_ok_and(|gate| {
-                matches!(gate.phase, Gate::Free) && !gate.admitting && gate.operations == 0
-            })
+            && self
+                .gate
+                .try_lock()
+                .is_ok_and(|gate| gate.shutdown_complete())
         {
             ManagedState::Drained
         } else {
@@ -509,7 +618,11 @@ impl<B: Device> Core<B> {
         let owner = {
             let mut gate = self.gate.lock().unwrap();
             gate.close_admission();
-            gate.phase.owner().cloned()
+            if gate.can_discard_fenced_simulation() {
+                None
+            } else {
+                gate.phase.owner().cloned()
+            }
         };
         self.record.waiters.stop();
         if let Some(owner) = owner {
@@ -538,11 +651,16 @@ impl<B: Device> Core<B> {
             Some(false) => Ok(Outcome::Pending),
             // A scope that left the gate has a durable settlement. Refresh a
             // Granted value read just before that transition.
-            None => self
-                .record
-                .grant(source, &ReleaseTarget::Grant(grant))?
-                .map(|(_, result)| result)
-                .ok_or_else(|| invalid("missing original grant")),
+            None => {
+                let (_, saved) = self
+                    .record
+                    .grant(source, &ReleaseTarget::Grant(grant))?
+                    .ok_or_else(|| invalid("missing original grant"))?;
+                Ok(self
+                    .record
+                    .retired_simulation_handoff(source, grant, &saved, None)?
+                    .unwrap_or(saved))
+            }
         }
     }
 
@@ -676,6 +794,12 @@ impl<B: Device> Core<B> {
                 return Err(invalid("application withdrawn before device acquisition"));
             }
             drop(opening);
+            if let Some(dynamics) = &self.fleet_dynamics {
+                let tracking_mode = self.binding.config.modes[owner.mode]
+                    .tracking()
+                    .map(|_| mode.as_str());
+                (dynamics.select_mode)(&mut ordinary, tracking_mode, end)?;
+            }
             let acquired = B::acquire(self, &mut ordinary, &owner, end)?;
             Ok::<_, io::Error>((acquired, prepared_tracking, body))
         })();
@@ -851,6 +975,9 @@ impl<B: Device> Core<B> {
         let mut gate = self.gate.lock().unwrap();
         if !gate.admitting {
             return Err(invalid("ordinary admission is closed"));
+        }
+        if gate.reset_reserved {
+            return Err(invalid("simulation cancellation owns the physical scope"));
         }
         let now = Instant::now();
         if end <= now {
@@ -1200,37 +1327,72 @@ impl<B: Device> Core<B> {
                 Outcome::Denied("explicit simulation cancellation is not authorized".into()),
             );
         };
-        let protection_end = self.protection_end(Instant::now())?;
-        let (mut fenced, occupied, reset_end) = match self.reserve_simulation_reset(
-            source,
-            grant,
-            generation,
-            protection_end.min(authority),
-        ) {
+        let reservation = match self.reserve_simulation_cancel(source, grant, generation, authority)
+        {
             Ok(reservation) => reservation,
-            Err(error) => return self.settle_release(ticket, Outcome::Denied(error.into())),
+            Err(error) => return self.finish_simulation_denial(source, request, error),
         };
-        let result = reset(
+        let protection_end = reservation.protection_end;
+        let ready = if reservation.fence_on_entry {
+            Ok((false, true))
+        } else {
+            self.reserve_simulation_reset(
+                source,
+                grant,
+                generation,
+                reservation.end,
+                reservation.authority_until,
+            )
+        };
+        let (fenced, occupied) = match ready {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                drop(reservation);
+                return self.finish_simulation_denial(source, request, error);
+            }
+        };
+        let mut progress = crate::ResetProgress {
+            fenced,
+            started: false,
+        };
+        let mut reset_end = None;
+        let physical = reset(
             &self.revoke,
             generation,
             protection_end,
-            reset_end,
-            &mut fenced,
-        )
-        .and_then(|()| {
-            if Instant::now() > reset_end {
+            &mut progress,
+            &mut || {
+                self.check_simulation_cancel(reservation.end)?;
+                let fence = occupied.then_some(GrantSettlement {
+                    id: grant,
+                    generation_fenced: true,
+                });
+                self.record.settle(ticket, &Outcome::Pending, fence)?;
+                let now = self.check_simulation_cancel(reservation.end)?;
+                let end = self.protection_end(now)?.min(reservation.end);
+                reset_end = Some(end);
+                Ok(end)
+            },
+        );
+        let world_verified = if physical.is_ok() && progress.fenced {
+            Some(true)
+        } else {
+            progress.started.then_some(false)
+        };
+        let result = physical.and_then(|()| {
+            if reset_end.is_none_or(|end| Instant::now() > end) {
                 Err(io::ErrorKind::TimedOut.into())
-            } else if !fenced {
+            } else if !progress.fenced {
                 Err(io::Error::other("simulation writer was not fenced"))
             } else {
                 Ok(())
             }
         });
-        if !fenced {
+        if !progress.fenced {
             let owner = self.gate.lock().unwrap().phase.owner().cloned();
             if let Some(owner) = owner {
                 // An expired reset cannot consume the original protection reserve.
-                let _ = B::stop(self, &owner, protection_end, &mut fenced, false);
+                let _ = B::stop(self, &owner, protection_end, &mut progress.fenced, false);
             }
         }
         let outcome = Arc::new(Outcome::Closed {
@@ -1244,16 +1406,44 @@ impl<B: Device> Core<B> {
         });
         let settlement = occupied.then_some(GrantSettlement {
             id: grant,
-            generation_fenced: fenced,
+            generation_fenced: progress.fenced,
         });
         if self
-            .commit_simulation_reset((source, request), settlement, &outcome)
+            .commit_simulation_reset((source, request), settlement, &outcome, world_verified)
             .is_ok()
         {
             return Ok(Arc::unwrap_or_clone(outcome));
         }
         self.retry_release_commit(source, request, move |core, ticket| {
-            core.commit_simulation_reset(ticket, settlement, &outcome)
+            core.commit_simulation_reset(ticket, settlement, &outcome, world_verified)
+        });
+        Ok(Outcome::Pending)
+    }
+
+    fn check_simulation_cancel(&self, end: Instant) -> io::Result<Instant> {
+        let gate = self.gate.lock().unwrap();
+        let now = Instant::now();
+        if !gate.admitting || now >= end {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(now)
+    }
+
+    fn finish_simulation_denial(
+        self: &Arc<Self>,
+        source: &str,
+        request: &Request,
+        reason: &'static str,
+    ) -> io::Result<Outcome> {
+        let denied = Outcome::Denied(reason.into());
+        if self
+            .settle_release(Some((source, request)), denied.clone())
+            .is_ok()
+        {
+            return Ok(denied);
+        }
+        self.retry_release_commit(source, request, move |core, ticket| {
+            core.settle_release(Some(ticket), denied.clone()).map(drop)
         });
         Ok(Outcome::Pending)
     }
@@ -1281,13 +1471,101 @@ impl<B: Device> Core<B> {
         });
     }
 
+    fn reserve_simulation_cancel(
+        &self,
+        source: &str,
+        grant: u64,
+        generation: u64,
+        session_end: Instant,
+    ) -> Result<ResetReservation<'_>, &'static str> {
+        let mut gate = self.gate.lock().unwrap();
+        if !gate.admitting || Instant::now() >= session_end {
+            return Err("explicit simulation cancellation admission expired");
+        }
+        if gate.reset_reserved {
+            return Err("another simulation cancellation owns the physical scope");
+        }
+        let owner_matches = |owner: &Owner| {
+            owner.source == source && owner.grant == grant && owner.device == Some(generation)
+        };
+        let until = match &gate.phase {
+            Gate::Open(owner)
+            | Gate::Closing {
+                owner,
+                successor: None,
+                ..
+            }
+            | Gate::Settling {
+                owner,
+                successor: None,
+                ..
+            }
+            | Gate::AwaitingHandoff {
+                owner,
+                successor: None,
+                ..
+            } if owner_matches(owner) => owner.authorized_until(),
+            Gate::Free | Gate::ResetRequired => {
+                gate.last_handback
+                    .filter(|last| last.grant == grant && last.generation == generation)
+                    .ok_or("original simulation generation no longer owns the world")?
+                    .authority_until
+            }
+            _ => return Err("original simulation generation no longer owns the world"),
+        }
+        .ok_or("original simulation authorization expired")?;
+        let end = self
+            .instant_at(until)
+            .ok_or("invalid original simulation authorization")?
+            .min(session_end);
+        let now = Instant::now();
+        if now >= end {
+            return Err("original simulation authorization expired");
+        }
+        let protection_end = self
+            .protection_end(now)
+            .map_err(|_| "invalid simulation protection budget")?;
+        gate.reset_reserved = true;
+        let fence_on_entry = match &gate.phase {
+            Gate::Free | Gate::ResetRequired => {
+                gate.phase = Gate::ResetReserved;
+                false
+            }
+            Gate::Open(owner) => {
+                let owner = owner.clone();
+                let check = StopCheck::claim(&owner.stop_check);
+                self.close_gate(&mut gate.phase, &owner, None, false);
+                if let Some(check) = check {
+                    gate.phase = Gate::Resetting(Resetting {
+                        grant,
+                        owner: Some(owner),
+                        authority_until: until,
+                        _check: Some(check),
+                    });
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        Ok(ResetReservation {
+            gate: &self.gate,
+            authority_until: until,
+            end,
+            protection_end,
+            fence_on_entry,
+        })
+    }
+
     fn reserve_simulation_reset(
         &self,
         source: &str,
         grant: u64,
         generation: u64,
         end: Instant,
-    ) -> Result<(bool, bool, Instant), &'static str> {
+        authority_until: u64,
+    ) -> Result<(bool, bool), &'static str> {
         loop {
             let mut gate = self.gate.lock().unwrap();
             if Instant::now() >= end || !gate.admitting {
@@ -1295,15 +1573,6 @@ impl<B: Device> Core<B> {
             }
             let matches = |owner: &Owner| {
                 owner.grant == grant && owner.device == Some(generation) && owner.source == source
-            };
-            let authority = |until: Option<u64>| {
-                let until = until
-                    .filter(|until| *until > monotonic_ns())
-                    .ok_or("original simulation authorization expired")?;
-                let cutoff = self
-                    .instant_at(until)
-                    .ok_or("invalid original simulation authorization")?;
-                Ok::<_, &'static str>((until, end.min(cutoff)))
             };
             if let Gate::AwaitingHandoff {
                 owner,
@@ -1326,35 +1595,42 @@ impl<B: Device> Core<B> {
                     finish_claim_after_publish: true,
                 };
                 drop(gate);
-                self.settle_protection(&owner, protection, None)
-                    .map_err(|_| "original simulation protection is awaiting the ledger")?;
+                if self.settle_protection(&owner, protection, None).is_err() {
+                    std::thread::sleep(
+                        Duration::from_millis(20)
+                            .min(end.saturating_duration_since(Instant::now())),
+                    );
+                }
                 continue;
             }
             let ready = match &gate.phase {
-                Gate::Free => {
-                    let Some(last) = gate
+                Gate::ResetReserved => {
+                    if !gate
                         .last_handback
-                        .filter(|last| last.grant == grant && last.generation == generation)
-                    else {
+                        .is_some_and(|last| last.grant == grant && last.generation == generation)
+                    {
                         return Err("original simulation generation no longer owns the world");
-                    };
-                    let (authority_until, reset_end) = authority(last.authority_until)?;
+                    }
                     gate.phase = Gate::Resetting(Resetting {
                         grant,
                         owner: None,
                         authority_until,
                         _check: None,
                     });
-                    return Ok((true, false, reset_end));
+                    return Ok((true, false));
                 }
-                Gate::Open(owner) if matches(owner) => Some((owner, false)),
                 Gate::AwaitingHandoff {
                     owner,
                     fenced,
                     successor: None,
                     durable,
                     ..
-                } if matches(owner) => (*durable).then_some((owner, *fenced)),
+                } if matches(owner) => {
+                    if *durable && !*fenced {
+                        return Err("original simulation writer was not fenced");
+                    }
+                    (*durable).then_some(owner)
+                }
                 Gate::Closing {
                     owner,
                     successor: None,
@@ -1365,22 +1641,20 @@ impl<B: Device> Core<B> {
                     successor: None,
                     ..
                 } if matches(owner) => None,
-                Gate::Resetting(prior) if prior.grant == grant => None,
                 _ => return Err("original simulation generation no longer owns the world"),
             };
-            if let Some((owner, fenced)) = ready
+            if let Some(owner) = ready
                 && let Some(check) = StopCheck::claim(&owner.stop_check)
             {
                 let owner = owner.clone();
-                let (authority_until, reset_end) = authority(owner.authorized_until())?;
-                self.close_gate(&mut gate.phase, &owner, None, fenced);
+                self.close_gate(&mut gate.phase, &owner, None, true);
                 gate.phase = Gate::Resetting(Resetting {
                     grant,
                     owner: Some(owner),
                     authority_until,
                     _check: Some(check),
                 });
-                return Ok((fenced, true, reset_end));
+                return Ok((true, true));
             }
             drop(gate);
             std::thread::sleep(
@@ -1394,6 +1668,7 @@ impl<B: Device> Core<B> {
         ticket: (&str, &Request),
         settlement: Option<GrantSettlement>,
         outcome: &Arc<Outcome>,
+        world_verified: Option<bool>,
     ) -> io::Result<()> {
         let Outcome::Closed {
             grant,
@@ -1415,8 +1690,12 @@ impl<B: Device> Core<B> {
                 let Gate::Resetting(reset) = &mut gate.phase else {
                     unreachable!("reset owns the gate")
                 };
+                debug_assert_eq!(reset.grant, *grant);
                 let owner = reset.owner.take();
                 let authority_until = Some(reset.authority_until);
+                if let Some(verified) = world_verified {
+                    gate.reset_required = !verified;
+                }
                 gate.phase = match (owner, handed_back) {
                     (Some(owner), false) => Gate::AwaitingHandoff {
                         owner,
@@ -1433,6 +1712,7 @@ impl<B: Device> Core<B> {
                         });
                         Gate::Free
                     }
+                    (None, false) if gate.reset_required => Gate::ResetRequired,
                     (None, false) => Gate::Free,
                 };
             },
@@ -1987,7 +2267,15 @@ impl<B: Device> Core<B> {
                             });
                             self.publish_cancel(&gate, cancelled);
                         }
-                        gate.phase = successor.map_or(Gate::Free, Gate::Opening);
+                        gate.phase = if gate.reset_reserved {
+                            debug_assert!(successor.is_none());
+                            Gate::ResetReserved
+                        } else if gate.reset_required {
+                            debug_assert!(successor.is_none());
+                            Gate::ResetRequired
+                        } else {
+                            successor.map_or(Gate::Free, Gate::Opening)
+                        };
                     } else {
                         gate.phase = Gate::AwaitingHandoff {
                             owner: current.clone(),

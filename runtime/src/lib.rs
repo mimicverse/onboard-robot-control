@@ -14,8 +14,9 @@ pub use fleet_policy::{
 use onboard_hardware_sdk::{gimbal, joint::FleetControl};
 use onboard_robot_control_core::{Core, GimbalDevice, ManagedHardware, ObservationPermit};
 pub use onboard_robot_control_core::{
-    FleetCancelReset, FleetHandbackNotice, FleetStopConfirmation, FleetStopRead, FleetStopTime,
-    GimbalBody, JointRange, ReferenceKind, read_host_stop,
+    FleetCancelReset, FleetDynamics, FleetHandbackNotice, FleetStopConfirmation, FleetStopRead,
+    FleetStopTime, GimbalBody, JointRange, ReferenceKind, ResetProgress, SimulationObservations,
+    read_host_stop,
 };
 use onboard_robot_control_sdk::{Client, ManagedState, Management};
 use serde::{Serialize, de::DeserializeOwned};
@@ -313,11 +314,56 @@ impl<'a> RuntimeHost<'a> {
         PreparePolicy: FnMut(&str, Policy) -> io::Result<FleetPolicy>,
         Backend: FleetControl + Send + 'static,
     {
+        self.run_fleet_with_mode_configuration(
+            validate_endpoints,
+            |input, stop, _| prepare_fleet(input, stop),
+            open_fleet,
+            classify_policy,
+            prepare_policies,
+            (cancel_reset, None),
+        )
+    }
+
+    /// Run a Fleet whose hardware configuration depends on its named tracking policies.
+    pub fn run_fleet_with_mode_configuration<
+        Input,
+        Prepared,
+        Backend,
+        Policy,
+        Setup,
+        PreparePolicy,
+    >(
+        self,
+        validate_endpoints: impl FnOnce(&Input, &BTreeSet<PathBuf>) -> io::Result<()>,
+        prepare_fleet: impl FnOnce(
+            Input,
+            FleetStopConfirmation,
+            &[FleetTrackingPolicy<&Policy>],
+        ) -> io::Result<(Prepared, Vec<(String, JointRange)>)>,
+        open_fleet: impl FnOnce(Prepared, Instant) -> io::Result<(Backend, FleetStopRead<Backend>)>,
+        classify_policy: impl Fn(&Policy) -> (ReferenceKind, bool),
+        prepare_policies: impl FnOnce(
+            Option<Setup>,
+            Instant,
+            &[FleetTrackingPolicy<&Policy>],
+        ) -> io::Result<PreparePolicy>,
+        hooks: (
+            Option<FleetCancelReset<Backend::Revocation>>,
+            Option<FleetDynamics<Backend>>,
+        ),
+    ) -> io::Result<()>
+    where
+        Input: DeserializeOwned,
+        Policy: DeserializeOwned,
+        Setup: DeserializeOwned,
+        PreparePolicy: FnMut(&str, Policy) -> io::Result<FleetPolicy>,
+        Backend: FleetControl + Send + 'static,
+    {
         let Self {
             launch,
             fleet_handback,
         } = self;
-        let can_settle_cancel = fleet_handback.is_some() || cancel_reset.is_some();
+        let can_settle_cancel = fleet_handback.is_some() || hooks.0.is_some();
         run_device(
             launch,
             validate_endpoints,
@@ -329,7 +375,7 @@ impl<'a> RuntimeHost<'a> {
                         "explicit Cancel settlement requires Fleet handback",
                     ));
                 }
-                let (fleet, joints) = prepare_fleet(input, stop)?;
+                let (fleet, joints) = prepare_fleet(input, stop, &control.tracking_policies())?;
                 Ok((
                     fleet,
                     control.qualify_fleet(joints, classify_policy, dispatch, body_observations)?,
@@ -349,12 +395,12 @@ impl<'a> RuntimeHost<'a> {
                     check_startup(startup)?;
                     open_fleet(fleet, startup)
                 };
-                Core::open_managed_fleet_with_cancel_reset(
+                Core::open_managed_fleet_with_dynamics(
                     binding,
                     ledger,
                     open,
                     fleet_handback,
-                    cancel_reset,
+                    hooks,
                     body_observations,
                 )
             },
@@ -744,6 +790,7 @@ where
             {
                 core.close_admission();
             }
+            core.publish_simulation_observations();
             let ready = writeln!(
                 io::stdout().lock(),
                 "{}",
@@ -804,6 +851,7 @@ where
             }
             thread::sleep(config.shutdown_check_period);
         }
+        core.revoke_simulation_observations();
         for permit in observation_permits.values() {
             core.revoke_observation(permit);
         }

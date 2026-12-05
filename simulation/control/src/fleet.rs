@@ -8,8 +8,10 @@ use onboard_hardware_sdk::{
         FleetReceipt, FleetRevocation,
     },
 };
-use onboard_robot_control_runtime::{BodyFeedback, FleetStopTime};
-use onboard_robot_control_sdk::{BodyObservation, monotonic_ns};
+use onboard_robot_control_runtime::{
+    BodyFeedback, FleetStopTime, ResetProgress, SimulationObservations,
+};
+use onboard_robot_control_sdk::{ActuationPhase, BodyObservation, Deadline, monotonic_ns};
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -23,6 +25,7 @@ use std::{
 use crate::motion::{Capture, Completed};
 use crate::motion_witness;
 use crate::plant::{CycleTiming, Plant, Pose, Sample};
+use crate::substep_trace::SubstepTrace;
 
 const IDLE_POSE_PERIOD: Duration = Duration::from_millis(100);
 
@@ -53,6 +56,8 @@ struct Fenced {
 
 struct Shared {
     timestep: Duration,
+    observation_period: Duration,
+    observations: SimulationObservations,
     device: Mutex<Device>,
     changed: SampleChange,
     writer: Mutex<Option<Writer>>,
@@ -94,7 +99,13 @@ struct Cycle {
     deadline: Instant,
     context: Vec<usize>,
     batch: Arc<Batch>,
-    pose: Pose,
+    sample: Arc<Sample>,
+    actuation: ActuationPhase,
+}
+
+enum JointFeedbackSource {
+    Encoder,
+    Physical,
 }
 
 enum Targets {
@@ -109,6 +120,10 @@ struct Original {
 }
 
 pub struct Fleet {
+    run_binding: Option<String>,
+    startup_deadline: Instant,
+    trace: Option<SubstepTrace>,
+    trace_pending: Option<(Transaction, Arc<Sample>)>,
     revocation: Revocation,
     passive_worker: Option<JoinHandle<()>>,
     binding: Arc<Binding>,
@@ -150,20 +165,36 @@ fn invalid(message: &str) -> io::Error {
 impl Shared {
     fn run_passive(&self) {
         let mut next_idle_pose = Instant::now();
+        let mut next_standby_body = next_idle_pose;
         loop {
             let mut device = self.device.lock();
             if device.stopping {
                 return;
             }
             let started = Instant::now();
-            let Some(next) = device.passive.as_ref().map(|clock| clock.next) else {
-                if device.fault.is_some()
-                    || !device.plant.publishes_pose()
-                    || self.writer.lock().is_some()
+            let next = device.passive.as_ref().map(|clock| clock.next);
+            let idle = self.writer.lock().is_none();
+            if idle && started >= next_standby_body && next.is_none_or(|next| started < next) {
+                next_standby_body = started + self.observation_period;
+                drop(device);
+                // The callback takes the ordinary Fleet owner before Device.
+                if self
+                    .observations
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|read| (read.refresh_standby_body)())
                 {
-                    self.changed.wait(device, None);
+                    next_idle_pose = started + IDLE_POSE_PERIOD;
+                }
+                continue;
+            }
+            let Some(next) = next else {
+                if device.fault.is_some() || !device.plant.publishes_pose() || !idle {
+                    self.changed.wait(device, idle.then_some(next_standby_body));
                 } else if started < next_idle_pose {
-                    self.changed.wait(device, Some(next_idle_pose));
+                    self.changed
+                        .wait(device, Some(next_idle_pose.min(next_standby_body)));
                 } else {
                     // Publish a real idle pose without advancing physics or
                     // replacing the feedback used by Control.
@@ -174,7 +205,14 @@ impl Shared {
                 continue;
             };
             if started < next {
-                self.changed.wait(device, Some(next));
+                self.changed.wait(
+                    device,
+                    Some(if idle {
+                        next.min(next_standby_body)
+                    } else {
+                        next
+                    }),
+                );
                 continue;
             }
             match device.plant.advance_passive() {
@@ -241,7 +279,7 @@ impl Shared {
         transaction: Transaction,
         initial: Pose,
         scope: &[usize],
-        positions: &[f64],
+        (positions, actuation): (&[f64], ActuationPhase),
         timing: &mut CycleTiming,
     ) -> io::Result<Instant> {
         let deadline = timing.deadline();
@@ -260,7 +298,10 @@ impl Shared {
             Ok(())
         };
         let started_ns = monotonic_ns();
-        let (latched_at, sample) = device.plant.advance(scope, positions, authorize, timing)?;
+        let (latched_at, sample) =
+            device
+                .plant
+                .advance(transaction, scope, positions, actuation, authorize, timing)?;
         authorize(timing)?;
         if let Some(capture) = &self.capture {
             capture.record(
@@ -365,13 +406,14 @@ impl Revocation {
         &self,
         generation: u64,
         protection_end: Instant,
-        reset_end: Instant,
-        fenced: &mut bool,
+        progress: &mut ResetProgress,
+        authorize_reset: &mut dyn FnMut() -> io::Result<Instant>,
     ) -> io::Result<()> {
-        if !*fenced {
+        if !progress.fenced {
             self.revoke_all(generation, protection_end)?;
-            *fenced = true;
+            progress.fenced = true;
         }
+        let reset_end = authorize_reset()?;
         let shared = &self.0;
         let mut device = device_before(shared, reset_end)?;
         // A new acquisition invalidates the previous fence while holding
@@ -390,11 +432,12 @@ impl Revocation {
             return Ok(());
         }
         before(reset_end)?;
-        let result = device
-            .plant
-            .return_to_stand(generation, reset_end, |event| {
-                let _ = shared.stand_log.try_send(event);
-            });
+        let result =
+            device
+                .plant
+                .return_to_stand(generation, reset_end, &mut progress.started, |event| {
+                    let _ = shared.stand_log.try_send(event);
+                });
         match result {
             Ok(sample) => {
                 device.fenced.as_mut().unwrap().reset = true;
@@ -420,6 +463,7 @@ impl Fleet {
     pub fn new(
         plant: Plant,
         binding: Binding,
+        new_world: (Option<String>, Instant, Duration),
         body: BodyFeedback,
         receipt_capacity: NonZeroUsize,
         capture: Option<Arc<Capture>>,
@@ -440,8 +484,12 @@ impl Fleet {
                 let _ = writeln!(io::stderr().lock(), "{event}");
             }
         })?;
+        let (run_binding, startup_deadline, observation_period) = new_world;
+        let observations = plant.observations().unwrap_or_default();
         let shared = Arc::new(Shared {
             timestep: plant.timestep,
+            observation_period: observation_period.max(plant.timestep),
+            observations,
             device: Mutex::new(Device {
                 plant,
                 sample: None,
@@ -460,6 +508,10 @@ impl Fleet {
             .name("mujoco-passive".into())
             .spawn(move || device.run_passive())?;
         Ok(Self {
+            run_binding,
+            startup_deadline,
+            trace: None,
+            trace_pending: None,
             revocation: Revocation(shared),
             passive_worker: Some(passive_worker),
             binding: Arc::new(binding),
@@ -473,8 +525,104 @@ impl Fleet {
         })
     }
 
+    pub fn verify_fresh_world(&self, binding: &str) -> io::Result<Instant> {
+        let shared = &self.revocation.0;
+        let deadline = self.startup_deadline;
+        let device = device_before(shared, deadline)?;
+        if self.run_binding.as_deref() != Some(binding)
+            || shared.writer.lock().is_some()
+            || device.fenced.is_some()
+            || device.passive.is_some()
+            || device.fault.is_some()
+            || device.stopping
+        {
+            return Err(invalid(
+                "The new simulation world is not independently available",
+            ));
+        }
+        device.plant.verify_fresh_world(deadline)?;
+        before(deadline)?;
+        Ok(deadline)
+    }
+
+    pub fn enable_substep_trace(&mut self, trace: SubstepTrace) -> io::Result<()> {
+        self.revocation
+            .0
+            .device
+            .lock()
+            .plant
+            .enable_target_trace()?;
+        self.trace = Some(trace);
+        Ok(())
+    }
+
+    pub fn capture_confirmation(&mut self, receipt: &FleetReceipt, adopted_at: Deadline) {
+        if let Some(trace) = &mut self.trace
+            && let Some((transaction, input)) = self.trace_pending.take()
+            && transaction == receipt.transaction
+        {
+            trace.confirm(receipt, adopted_at, &input);
+        }
+    }
+
+    pub fn observations(&self) -> SimulationObservations {
+        Arc::clone(&self.revocation.0.observations)
+    }
+
+    pub fn refresh_standby_body(&mut self) -> bool {
+        let shared = Arc::clone(&self.revocation.0);
+        let Some(mut device) = shared.device.try_lock() else {
+            return false;
+        };
+        if device.stopping || shared.writer.lock().is_some() {
+            return false;
+        }
+        let sample = if device.fault.is_some() {
+            Err(io::ErrorKind::NotConnected.into())
+        } else if device.passive.is_some() {
+            // This is the worker that advances the passive clock. Read only
+            // an actual completed frame and never wait for another tick here.
+            device
+                .sample
+                .clone()
+                .ok_or_else(|| io::ErrorKind::WouldBlock.into())
+        } else {
+            // Do not let a previously cached reset frame replace this
+            // newer measurement when the next ordinary read starts.
+            device.sample = None;
+            device.plant.sample().map(Arc::new)
+        };
+        if sample
+            .and_then(|sample| self.publish_body(&sample))
+            .is_err()
+        {
+            let _ = self.body.publish(None);
+        }
+        true
+    }
+
+    fn publish_body(&mut self, snapshot: &Sample) -> io::Result<()> {
+        // A prepared cycle can use a frame already returned by an
+        // ordinary read. Publish its inertial evidence only once.
+        if self.last_body_sample != Some(snapshot.observed) {
+            self.body.publish(Some(BodyObservation {
+                first_observed: snapshot.observed,
+                last_observed: snapshot.observed,
+                angular_velocity_rad_per_s: snapshot.angular_velocity,
+                projected_gravity: snapshot.gravity,
+            }))?;
+            self.last_body_sample = Some(snapshot.observed);
+        }
+        Ok(())
+    }
+
     pub fn read_for_stop(&mut self, deadline: Instant) -> io::Result<(Batch, FleetStopTime)> {
-        let (batch, sample) = self.sample(deadline, |_| true, Instant::now())?;
+        let (batch, sample) = self.sample(
+            deadline,
+            |_| true,
+            Instant::now(),
+            JointFeedbackSource::Physical,
+        )?;
         let elapsed_ns = self
             .revocation
             .0
@@ -502,6 +650,33 @@ impl Fleet {
             }
             _ => Err(io::ErrorKind::PermissionDenied.into()),
         }
+    }
+
+    pub fn select_mode(&mut self, mode: Option<&str>, deadline: Instant) -> io::Result<()> {
+        let shared = &self.revocation.0;
+        let device = shared.available_device(deadline)?;
+        let writer = shared.writer.lock();
+        if writer.is_some() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        before(deadline)?;
+        device.plant.select_mode(mode)
+    }
+
+    pub fn prepare_actuation(
+        &mut self,
+        tx: Transaction,
+        deadline: Instant,
+        actuation: ActuationPhase,
+    ) -> io::Result<()> {
+        before(deadline)?;
+        let cycle = self
+            .cycle
+            .as_mut()
+            .filter(|cycle| cycle.transaction == tx && cycle.deadline == deadline)
+            .ok_or_else(|| invalid("Actuation requires the original prepared cycle"))?;
+        cycle.actuation = actuation;
+        Ok(())
     }
 
     fn acquire_scope(&mut self, scope: Vec<usize>, deadline: Instant) -> io::Result<u64> {
@@ -545,22 +720,20 @@ impl Fleet {
         deadline: Instant,
         scope: impl Fn(usize) -> bool,
         requested_at: Instant,
+        source: JointFeedbackSource,
     ) -> io::Result<(Batch, Arc<Sample>)> {
         before(deadline)?;
         let result = (|| {
             let snapshot = self.revocation.0.observed(deadline, requested_at)?;
             before(deadline)?;
-            // A prepared cycle can use a frame already returned by an
-            // ordinary read. Publish its inertial evidence only once.
-            if self.last_body_sample != Some(snapshot.observed) {
-                self.body.publish(Some(BodyObservation {
-                    first_observed: snapshot.observed,
-                    last_observed: snapshot.observed,
-                    angular_velocity_rad_per_s: snapshot.angular_velocity,
-                    projected_gravity: snapshot.gravity,
-                }))?;
-                self.last_body_sample = Some(snapshot.observed);
-            }
+            self.publish_body(&snapshot)?;
+            let (positions, velocities) = match source {
+                JointFeedbackSource::Physical => (
+                    snapshot.positions.as_slice(),
+                    snapshot.velocities.as_slice(),
+                ),
+                JointFeedbackSource::Encoder => snapshot.joint_feedback(),
+            };
             let samples = self
                 .binding
                 .joints
@@ -573,8 +746,8 @@ impl Fleet {
                             alarm: false,
                             first_observed_at: snapshot.observed,
                             last_observed_at: snapshot.observed,
-                            position_rad: Some(snapshot.positions[index]),
-                            velocity_rad_per_s: Some(snapshot.velocities[index]),
+                            position_rad: Some(positions[index]),
+                            velocity_rad_per_s: Some(velocities[index]),
                         })
                     } else {
                         Err(Fault {
@@ -607,6 +780,7 @@ impl Fleet {
         tx: Transaction,
         scope: &[usize],
         mut targets: Targets,
+        actuation: ActuationPhase,
         pose: &mut Pose,
         deadline: Instant,
     ) -> Result<Instant, (Transmission, io::Error)> {
@@ -685,7 +859,14 @@ impl Fleet {
                 let timing = timing
                     .as_mut()
                     .expect("Tracking positions have cycle timing");
-                match shared.advance(&mut device, tx, *pose, scope, &positions, timing) {
+                match shared.advance(
+                    &mut device,
+                    tx,
+                    *pose,
+                    scope,
+                    (&positions, actuation),
+                    timing,
+                ) {
                     Ok(latched_at) => latched_at,
                     Err(error) => {
                         if error.kind() != io::ErrorKind::Interrupted {
@@ -827,6 +1008,11 @@ impl Drop for Fleet {
         if let Some(worker) = self.passive_worker.take() {
             let _ = worker.join();
         }
+        if let Some(trace) = self.trace.take()
+            && let Err(error) = trace.finish(&shared.device.lock().plant)
+        {
+            eprintln!("MuJoCo substep trace: {error}");
+        }
     }
 }
 
@@ -839,8 +1025,13 @@ impl HardwareBackend for Fleet {
     }
 
     fn read(&mut self, deadline: Instant) -> io::Result<Batch> {
-        self.sample(deadline, |_| true, Instant::now())
-            .map(|(batch, _)| batch)
+        self.sample(
+            deadline,
+            |_| true,
+            Instant::now(),
+            JointFeedbackSource::Encoder,
+        )
+        .map(|(batch, _)| batch)
     }
 }
 
@@ -934,6 +1125,7 @@ impl FleetControl for Fleet {
             deadline,
             |index| scope.contains(&index) || context.contains(&index),
             requested_at,
+            JointFeedbackSource::Encoder,
         )?;
         let batch = Arc::new(batch);
         self.cycle = Some(Cycle {
@@ -941,7 +1133,8 @@ impl FleetControl for Fleet {
             deadline,
             context,
             batch: Arc::clone(&batch),
-            pose: sample.pose,
+            sample,
+            actuation: ActuationPhase::Primary,
         });
         Ok(batch)
     }
@@ -1022,7 +1215,11 @@ impl FleetControl for Fleet {
             .as_ref()
             .filter(|cycle| cycle.transaction == tx && cycle.deadline == deadline)
             .ok_or_else(|| invalid("MuJoCo submission requires the original prepared cycle"))?;
-        let mut pose = cycle.pose;
+        let mut pose = cycle.sample.pose;
+        if self.trace.is_some() {
+            self.trace_pending = Some((tx, Arc::clone(&cycle.sample)));
+        }
+        let actuation = cycle.actuation;
         let targets = match self.positions(&scope, &command)? {
             Some(positions) => Ok(Targets::Positions(positions)),
             None => Self::hold_positions(&cycle.batch, &scope).map(Targets::Hold),
@@ -1056,7 +1253,7 @@ impl FleetControl for Fleet {
         drop(qualified);
         let result = targets
             .map_err(|error| (Transmission::NotSent, error))
-            .and_then(|targets| self.dispatch(tx, &scope, targets, &mut pose, deadline));
+            .and_then(|targets| self.dispatch(tx, &scope, targets, actuation, &mut pose, deadline));
         let receipt = self.receipt(tx, &scope, pose, result);
         self.originals
             .get_mut(&tx)

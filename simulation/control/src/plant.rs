@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 mimicverse.ai
 // SPDX-License-Identifier: GPL-3.0-only
 
-use onboard_robot_control_sdk::monotonic_ns;
+use onboard_hardware_sdk::Transaction;
+use onboard_robot_control_sdk::{ActuationPhase, monotonic_ns};
 use pyo3::{ffi, prelude::*, types::PyModule};
 use rustix::thread::CpuSet;
 use rustix::time::{ClockId, clock_gettime};
@@ -15,7 +16,7 @@ use std::{
 
 use crate::snapshots::{Frame, RobotReader, SnapshotSource};
 
-type FeedbackValues = (
+type PhysicalFeedbackValues = (
     u64,
     u64,
     u64,
@@ -29,6 +30,8 @@ type FeedbackValues = (
     [f64; 3],
     [f64; 4],
 );
+type EncoderFeedback = (Vec<f64>, Vec<f64>);
+type FeedbackValues = (PhysicalFeedbackValues, Option<EncoderFeedback>);
 
 pub struct Sample {
     pub ns: u64,
@@ -36,11 +39,21 @@ pub struct Sample {
     pub observed: Instant,
     pub positions: Vec<f64>,
     pub velocities: Vec<f64>,
+    encoder: Option<EncoderFeedback>,
     pub enabled: Vec<bool>,
     pub angular_velocity: [f64; 3],
     pub gravity: [f64; 3],
     root_orientation_wxyz: [f64; 4],
     pub pose: Pose,
+}
+
+impl Sample {
+    pub fn joint_feedback(&self) -> (&[f64], &[f64]) {
+        self.encoder
+            .as_ref()
+            .map(|(positions, velocities)| (positions.as_slice(), velocities.as_slice()))
+            .unwrap_or((&self.positions, &self.velocities))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -60,6 +73,7 @@ pub struct GroundPlane {
 pub struct Plant {
     inner: Py<PyAny>,
     snapshots: Option<SnapshotSource>,
+    trace_targets: bool,
     pub joints: Vec<String>,
     pub joint_limits: Vec<[f64; 2]>,
     pub substeps: usize,
@@ -278,6 +292,7 @@ impl Plant {
                 timestep: Duration::from_nanos(inner.getattr("timestep_ns")?.extract()?),
                 inner: inner.unbind(),
                 snapshots: None,
+                trace_targets: false,
             })
         })?;
         if let Some((socket, uid, binding)) = robot_pose {
@@ -299,6 +314,10 @@ impl Plant {
 
     pub fn publishes_pose(&self) -> bool {
         self.snapshots.is_some()
+    }
+
+    pub fn observations(&self) -> Option<onboard_robot_control_runtime::SimulationObservations> {
+        self.snapshots.as_ref().map(SnapshotSource::observations)
     }
 
     pub fn sample(&self) -> io::Result<Sample> {
@@ -331,14 +350,43 @@ impl Plant {
     }
 
     fn sample_values(&self) -> io::Result<FeedbackValues> {
-        Python::attach(|py| self.inner.bind(py).call_method0("sample")?.extract())
-            .map_err(io::Error::other)
+        Python::attach(|py| {
+            self.inner
+                .bind(py)
+                .call_method0("sample_with_encoder")?
+                .extract()
+        })
+        .map_err(io::Error::other)
+    }
+
+    pub fn enable_target_trace(&mut self) -> io::Result<()> {
+        Python::attach(|py| {
+            self.inner
+                .bind(py)
+                .call_method1("enable_target_trace", (crate::substep_trace::CAPACITY,))
+                .map(drop)
+        })
+        .map_err(io::Error::other)?;
+        self.trace_targets = true;
+        Ok(())
+    }
+
+    pub fn target_trace_json(&self) -> io::Result<String> {
+        Python::attach(|py| {
+            self.inner
+                .bind(py)
+                .call_method0("target_trace_json")?
+                .extract()
+        })
+        .map_err(io::Error::other)
     }
 
     pub(crate) fn advance(
         &self,
+        transaction: Transaction,
         indices: &[usize],
         positions: &[f64],
+        actuation: ActuationPhase,
         authorize: impl Fn(&mut CycleTiming) -> io::Result<()>,
         timing: &mut CycleTiming,
     ) -> io::Result<(Instant, Sample)> {
@@ -347,7 +395,16 @@ impl Plant {
             let plant = self.inner.bind(py);
             timing.authorize_phase(CyclePhase::TargetLatch, &authorize)?;
             plant
-                .call_method1("set_target", (indices, positions))
+                .call_method1(
+                    "set_target",
+                    (
+                        indices,
+                        positions,
+                        actuation == ActuationPhase::Receiver,
+                        self.trace_targets
+                            .then_some((transaction.generation, transaction.request)),
+                    ),
+                )
                 .map_err(io::Error::other)?;
             let latched_at = Instant::now();
             // The first authorized physical tick may detach the base. A
@@ -364,7 +421,7 @@ impl Plant {
             }
             timing.authorize_phase(CyclePhase::Feedback, &authorize)?;
             let values = plant
-                .call_method0("sample")
+                .call_method0("sample_with_encoder")
                 .and_then(|sample| sample.extract())
                 .map_err(io::Error::other)?;
             Ok::<_, io::Error>((latched_at, values))
@@ -384,6 +441,7 @@ impl Plant {
     }
 
     fn decode_feedback(&self, values: FeedbackValues) -> io::Result<Sample> {
+        let (values, encoder) = values;
         let (
             ns,
             sampled_at_boottime_ms,
@@ -409,6 +467,14 @@ impl Plant {
         if [positions.len(), velocities.len(), enabled.len()]
             .iter()
             .any(|len| *len != self.joints.len())
+            || encoder.as_ref().is_some_and(|(positions, velocities)| {
+                positions.len() != self.joints.len()
+                    || velocities.len() != self.joints.len()
+                    || positions
+                        .iter()
+                        .chain(velocities)
+                        .any(|value| !value.is_finite())
+            })
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -421,6 +487,7 @@ impl Plant {
             observed,
             positions,
             velocities,
+            encoder,
             enabled,
             angular_velocity,
             gravity,
@@ -472,7 +539,7 @@ impl Plant {
         let values = Python::attach(|py| {
             let plant = self.inner.bind(py);
             plant.call_method0("tick")?;
-            plant.call_method0("sample")?.extract()
+            plant.call_method0("sample_with_encoder")?.extract()
         })
         .map_err(io::Error::other)?;
         self.decode_sample(values)
@@ -482,10 +549,34 @@ impl Plant {
         self.call("disable")
     }
 
+    pub fn verify_fresh_world(&self, deadline: Instant) -> io::Result<()> {
+        Python::attach(|py| {
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            self.inner
+                .bind(py)
+                .call_method0("verify_fresh_world")
+                .map(drop)
+                .map_err(io::Error::other)
+        })
+    }
+
+    pub fn select_mode(&self, mode: Option<&str>) -> io::Result<()> {
+        Python::attach(|py| {
+            self.inner
+                .bind(py)
+                .call_method1("select_mode", (mode,))
+                .map(drop)
+        })
+        .map_err(io::Error::other)
+    }
+
     pub fn return_to_stand(
         &self,
         generation: u64,
         deadline: Instant,
+        started: &mut bool,
         record: impl Fn(serde_json::Value),
     ) -> io::Result<Sample> {
         let capture = |event: &str, sample: &Sample| {
@@ -509,6 +600,7 @@ impl Plant {
             if Instant::now() >= deadline {
                 return Err(io::ErrorKind::TimedOut.into());
             }
+            *started = true;
             self.inner
                 .bind(py)
                 .call_method0("return_to_stand")

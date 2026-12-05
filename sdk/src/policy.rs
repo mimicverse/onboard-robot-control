@@ -84,6 +84,8 @@ pub struct PolicyObservation<'a> {
     /// The selected policy row for the last confirmed slot, in policy order.
     /// An activation starts without an action. Core-generated holds clear it.
     pub previous_action: Option<&'a [f64]>,
+    /// Device targets from the last confirmed slot, in feedback order.
+    pub previous_targets_rad: &'a [f64],
     pub cutoff: Instant,
     pub deadline: Instant,
 }
@@ -108,12 +110,55 @@ pub trait PolicyState: Send {
         &mut self,
         observation: PolicyObservation<'_>,
         snapshot: &mut [f64],
-    ) -> io::Result<()>;
+    ) -> io::Result<MotionStage>;
+}
+
+/// The calculation to run with this observation.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum MotionStage {
+    #[default]
+    Actor,
+    HomeRamp {
+        weight: f64,
+    },
+    HoldingEndpoint,
+    ReceiverBlend {
+        weight: f64,
+    },
+    ReceiverSupport,
 }
 
 pub struct PolicySnapshot<'a> {
     pub observation: PolicyObservation<'a>,
     pub state: &'a [f64],
+    pub stage: MotionStage,
+}
+
+/// The actuator settings that accompany the selected position command.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ActuationPhase {
+    #[default]
+    Primary,
+    Receiver,
+}
+
+/// Feedback-driven transition status, committed only by the original receipt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TransitionProgress {
+    #[default]
+    Scheduled,
+    InProgress,
+    Complete,
+}
+
+/// The admission and execution instructions for a single candidate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StepControl {
+    pub prefix: Option<PrefixRequirement>,
+    pub actuation: ActuationPhase,
+    pub transition: TransitionProgress,
+    /// The selected slot prepares the home pose before applying walk input.
+    pub preparing_walk: bool,
 }
 
 /// Each offset is relative to the snapshot's observation sequence. A step is
@@ -123,7 +168,7 @@ pub struct FragmentOutput<'a> {
     action_width: usize,
     positions: &'a mut [f64],
     actions: &'a mut [f64],
-    scopes: &'a mut [Option<PrefixRequirement>],
+    control: &'a mut [StepControl],
 }
 
 /// Fill the device target and the raw policy output for the same candidate.
@@ -131,7 +176,7 @@ pub struct FragmentStep<'a> {
     pub positions_rad: &'a mut [f64],
     /// Empty for modes that do not consume policy action history.
     pub raw_action: &'a mut [f64],
-    pub prefix: &'a mut Option<PrefixRequirement>,
+    pub control: &'a mut StepControl,
 }
 
 impl<'a> FragmentOutput<'a> {
@@ -140,14 +185,14 @@ impl<'a> FragmentOutput<'a> {
         positions: &'a mut [f64],
         action_width: usize,
         actions: &'a mut [f64],
-        scopes: &'a mut [Option<PrefixRequirement>],
+        control: &'a mut [StepControl],
     ) -> Self {
         Self {
             axes,
             action_width,
             positions,
             actions,
-            scopes,
+            control,
         }
     }
 
@@ -161,7 +206,7 @@ impl<'a> FragmentOutput<'a> {
             raw_action: self
                 .actions
                 .get_mut(action..action.checked_add(self.action_width)?)?,
-            prefix: self.scopes.get_mut(offset)?,
+            control: self.control.get_mut(offset)?,
         })
     }
 }
@@ -181,6 +226,16 @@ pub trait ControlPolicy: Send + Sync {
         _body: BodyObservation,
     ) -> io::Result<()> {
         Ok(())
+    }
+
+    /// A feedback-qualified transition uses an open manual slot grid.
+    fn feedback_transition(&self) -> bool {
+        false
+    }
+
+    /// The selected policy needs an open manual grid for preparation or completion.
+    fn requires_manual_grid(&self) -> bool {
+        self.feedback_transition()
     }
 
     /// Called before publishing the run binding. Joint names are in fleet order.

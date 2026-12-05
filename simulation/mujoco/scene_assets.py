@@ -29,6 +29,7 @@ _SIMULATION_FIELDS = {
     "physics_dt", "decimation", "integrator", "iterations", "ls_iterations",
     "ccd_iterations", "fixed_joints", "floor_friction",
 }
+_OPTIONAL_SIMULATION_FIELDS = {"gimbal_joints", "body_joint_backlash_rad", "multi_ccd"}
 _INTEGRATORS = {
     "euler": mujoco.mjtIntegrator.mjINT_EULER,
     "implicitfast": mujoco.mjtIntegrator.mjINT_IMPLICITFAST,
@@ -197,6 +198,12 @@ class Scene:
         option.iterations = self.simulation["iterations"]
         option.ls_iterations = self.simulation["ls_iterations"]
         option.ccd_iterations = self.simulation["ccd_iterations"]
+        if "multi_ccd" in self.simulation:
+            flag = int(mujoco.mjtDisableBit.mjDSBL_MULTICCD)
+            if self.simulation["multi_ccd"]:
+                option.disableflags &= ~flag
+            else:
+                option.disableflags |= flag
         return spec
 
 
@@ -216,7 +223,7 @@ def _read_manifest(path: Path, expected_sha256: str) -> tuple[bytes, dict]:
         raise ValueError("Invalid scene manifest identity or source")
     simulation = record["simulation"]
     if (not isinstance(simulation, dict)
-            or not _SIMULATION_FIELDS <= simulation.keys() <= _SIMULATION_FIELDS | {"gimbal_joints"}):
+            or not _SIMULATION_FIELDS <= simulation.keys() <= _SIMULATION_FIELDS | _OPTIONAL_SIMULATION_FIELDS):
         raise ValueError("Invalid scene simulation fields")
     return manifest, record
 
@@ -235,6 +242,7 @@ def read_scene(path: Path, expected_sha256: str) -> Scene:
     gimbal = _names(simulation["gimbal_joints"], required=True) if "gimbal_joints" in simulation else ()
     all_joints = (*joint_order, *fixed_joints, *gimbal)
     friction = simulation["floor_friction"]
+    backlash = simulation.get("body_joint_backlash_rad", 0.0)
     iterations = ("iterations", "ls_iterations", "ccd_iterations")
     if (len(set(all_joints)) != len(all_joints)
             or (gimbal and len(gimbal) != 3)
@@ -242,6 +250,8 @@ def read_scene(path: Path, expected_sha256: str) -> Scene:
             or not isinstance(simulation["integrator"], str)
             or simulation["integrator"] not in _INTEGRATORS
             or type(simulation["decimation"]) is not int or simulation["decimation"] <= 0
+            or not _number(backlash) or backlash < 0
+            or type(simulation.get("multi_ccd", True)) is not bool
             or any(type(simulation[field]) is not int or simulation[field] < 0 for field in iterations)
             or not isinstance(friction, list) or len(friction) != 3
             or any(not _number(value) or value < 0 for value in friction)):

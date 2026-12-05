@@ -7,6 +7,7 @@ mod motion_witness;
 mod observer;
 mod plant;
 mod snapshots;
+mod substep_trace;
 
 use onboard_hardware_sdk::joint::{Binding, Joint};
 use onboard_robot_control_assembly as locomotion;
@@ -17,7 +18,7 @@ use rustix::thread::CpuSet;
 use serde::{Deserialize, Serialize};
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env, fs, io,
     num::NonZeroUsize,
     path::PathBuf,
@@ -102,6 +103,54 @@ impl Hardware {
         Ok(())
     }
 
+    fn bind_mode_actuation<'a>(
+        &mut self,
+        policies: impl IntoIterator<Item = (&'a str, &'a locomotion::LocomotionProfile)>,
+    ) -> io::Result<()> {
+        let policies: BTreeMap<_, _> = policies.into_iter().collect();
+        let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+        let Some(configured) = self.scenario.get_mut("mode_actuation") else {
+            if policies
+                .values()
+                .any(|policy| policy.receiver_handoff_mode().is_some())
+            {
+                return Err(invalid("Receiver handoff requires mode actuation"));
+            }
+            return Ok(());
+        };
+        let modes = configured
+            .as_object_mut()
+            .ok_or_else(|| invalid("Invalid mode actuation"))?;
+        if modes.is_empty()
+            || modes.len() != policies.len()
+            || !policies.keys().all(|name| modes.contains_key(*name))
+        {
+            return Err(invalid(
+                "Mode actuation must configure every tracking mode exactly once",
+            ));
+        }
+        for (name, policy) in &policies {
+            let configured = modes
+                .get_mut(*name)
+                .and_then(serde_json::Value::as_object_mut)
+                .ok_or_else(|| invalid("Invalid actuation for tracking mode"))?;
+            if configured.contains_key("receiver_mode") {
+                return Err(invalid(
+                    "Mode actuation takes its receiver from the tracking policy",
+                ));
+            }
+            if let Some(receiver) = policy.receiver_handoff_mode() {
+                if receiver == *name || !policies.contains_key(receiver) {
+                    return Err(invalid(
+                        "Receiver handoff requires a distinct tracking mode",
+                    ));
+                }
+                configured.insert("receiver_mode".into(), receiver.into());
+            }
+        }
+        Ok(())
+    }
+
     fn prepare(self) -> io::Result<(Self, Vec<(String, JointRange)>)> {
         let mut names = BTreeSet::new();
         let mut ids = BTreeSet::new();
@@ -121,6 +170,33 @@ impl Hardware {
                 io::ErrorKind::InvalidInput,
                 "Invalid MuJoCo axis binding or period",
             ));
+        }
+        if let Some(modes) = self
+            .scenario
+            .get("mode_actuation")
+            .and_then(serde_json::Value::as_object)
+        {
+            let body = &self.joints[..self.locomotion_axis_count()?];
+            for mode in modes.values() {
+                if let Some(targets) = mode.get("entry_targets_rad") {
+                    let covered = targets.as_object().is_some_and(|targets| {
+                        targets.len() == body.len()
+                            && body.iter().all(|joint| {
+                                let [min, max] = joint.limits_rad;
+                                targets
+                                    .get(&joint.name)
+                                    .and_then(serde_json::Value::as_f64)
+                                    .is_some_and(|angle| (min..=max).contains(&angle))
+                            })
+                    });
+                    if !covered {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "MuJoCo entry targets must cover the bounded locomotion scope",
+                        ));
+                    }
+                }
+            }
         }
         let ranges = self
             .joints
@@ -238,7 +314,13 @@ impl Hardware {
         Ok((plant, ground))
     }
 
-    fn open(self, body: BodyFeedback) -> io::Result<(fleet::Fleet, Option<motion::Provider>)> {
+    fn open(
+        self,
+        body: BodyFeedback,
+        deadline: std::time::Instant,
+        observation_period: Duration,
+        substep_trace: Option<PathBuf>,
+    ) -> io::Result<(fleet::Fleet, Option<motion::Provider>)> {
         let observer_cpus = self
             .observer_cpus
             .as_deref()
@@ -258,6 +340,30 @@ impl Hardware {
                 })
                 .collect(),
         };
+        let run_binding = self
+            .motion
+            .as_ref()
+            .map(|settings| settings.run_binding.clone());
+        let trace = substep_trace
+            .map(|path| {
+                let identity = run_binding.clone().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "The substep trace requires a motion binding",
+                    )
+                })?;
+                substep_trace::SubstepTrace::new(
+                    path,
+                    identity,
+                    self.scene.sha256.clone(),
+                    self.initial_pose.sha256.clone(),
+                    binding.joints[..locomotion_axis_count]
+                        .iter()
+                        .map(|axis| (axis.id, axis.name.clone()))
+                        .collect(),
+                )
+            })
+            .transpose()?;
         let source = if let Some(settings) = self.motion {
             let capture = Arc::new(motion::Capture::default());
             let provider = motion::Provider::start(
@@ -278,14 +384,18 @@ impl Hardware {
             None
         };
         let (capture, provider) = source.unzip();
-        let fleet = fleet::Fleet::new(
+        let mut fleet = fleet::Fleet::new(
             plant,
             binding,
+            (run_binding, deadline, observation_period),
             body,
             self.receipt_capacity,
             capture,
             observer_cpus,
         )?;
+        if let Some(trace) = trace {
+            fleet.enable_substep_trace(trace)?;
+        }
         Ok((fleet, provider))
     }
 }
@@ -308,11 +418,19 @@ fn main() -> io::Result<()> {
             .to_str()
             .filter(|mode| !mode.is_empty())
             .ok_or(io::ErrorKind::InvalidInput)?;
-        let selected = onboard_robot_control_runtime::fleet_policy::<
+        let mut selected = onboard_robot_control_runtime::fleet_policy::<
             Hardware,
             locomotion::LocomotionProfile,
             locomotion::Setup<Attitude>,
         >(&fs::read(config)?, mode)?;
+        selected.fleet.bind_mode_actuation(
+            std::iter::once((mode, &selected.policy)).chain(
+                selected
+                    .peers
+                    .iter()
+                    .map(|peer| (peer.name.as_str(), &peer.policy)),
+            ),
+        )?;
         let stop = selected.protection.stop_confirmation();
         if action == "check-world" {
             let (fleet, _) = selected.fleet.prepare()?;
@@ -367,7 +485,11 @@ fn main() -> io::Result<()> {
     let body = Cell::new(None);
     let fleet_layout = RefCell::new(Vec::new());
     let mut motion_provider = None;
-    RuntimeHost::command_line().run_fleet_with_cancel_reset(
+    let substep_trace = env::var_os("ONBOARD_SIMULATION_SUBSTEP_TRACE").map(PathBuf::from);
+    let capture_confirmation = substep_trace
+        .is_some()
+        .then_some(fleet::Fleet::capture_confirmation as _);
+    RuntimeHost::command_line().run_fleet_with_mode_configuration(
         |hardware: &Hardware, reserved| {
             if hardware.motion.as_ref().is_some_and(|settings| {
                 !settings.socket_path.is_absolute() || reserved.contains(&settings.socket_path)
@@ -392,16 +514,25 @@ fn main() -> io::Result<()> {
             }
             Ok(())
         },
-        |hardware: Hardware, stop| {
+        |mut hardware: Hardware, stop, policies| {
+            hardware.bind_mode_actuation(
+                policies
+                    .iter()
+                    .map(|mode| (mode.name.as_str(), mode.policy)),
+            )?;
             hardware.qualify_stop(stop)?;
+            let observation_period = policies.iter().fold(hardware.period, |period, mode| {
+                period.min(mode.policy.max_observation_age() / 2)
+            });
             let locomotion_axis_count = hardware.locomotion_axis_count()?;
             let (fleet, joints) = hardware.prepare()?;
             fleet_layout.replace(joints[..locomotion_axis_count].to_vec());
-            Ok((fleet, joints))
+            Ok(((fleet, observation_period), joints))
         },
-        |hardware, deadline| {
+        |(hardware, observation_period), deadline| {
             let feedback = body.take().ok_or_else(locomotion::missing_setup)?;
-            let (fleet, provider) = hardware.open(feedback)?;
+            let (fleet, provider) =
+                hardware.open(feedback, deadline, observation_period, substep_trace)?;
             if std::time::Instant::now() >= deadline {
                 return Err(io::ErrorKind::TimedOut.into());
             }
@@ -431,6 +562,16 @@ fn main() -> io::Result<()> {
                 policy.prepare(&inputs, walk)
             })
         },
-        Some(fleet::Revocation::reset_cancel),
+        (
+            Some(fleet::Revocation::reset_cancel),
+            Some(onboard_robot_control_runtime::FleetDynamics {
+                select_mode: fleet::Fleet::select_mode,
+                prepare_actuation: fleet::Fleet::prepare_actuation,
+                verify_fresh_world: fleet::Fleet::verify_fresh_world,
+                observations: fleet::Fleet::observations,
+                refresh_standby_body: fleet::Fleet::refresh_standby_body,
+                capture_confirmation,
+            }),
+        ),
     )
 }

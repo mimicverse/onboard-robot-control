@@ -56,7 +56,7 @@ impl ControlPolicy for Teaching {
                 (b.rad - a.rad).mul_add(weight, a.rad)
             };
         }
-        *step.prefix = Some(
+        step.control.prefix = Some(
             observation
                 .adopted
                 .last()

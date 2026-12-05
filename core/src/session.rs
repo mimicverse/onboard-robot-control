@@ -211,27 +211,33 @@ impl<B: Device> Core<B> {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         api::respond_management(&mut socket, |request| {
-            let (state, body_feedback_available) = match request {
-                Management::Status => {
-                    let available = self
-                        .gimbal_attitude
-                        .as_ref()
-                        .map(|sample| sample().is_some())
-                        .or_else(|| self.body_feedback_available());
-                    (self.managed_state(), available)
-                }
-                Management::Drain => (self.drain()?, None),
+            let state = match request {
+                Management::Status => return Ok(self.management_status()),
+                Management::Drain => self.drain()?,
                 Management::RevokeObservation { endpoint } => {
                     revoke_observation(&endpoint)?;
-                    (self.managed_state(), None)
+                    self.managed_state()
                 }
             };
             Ok(ManagementReport {
                 binding: self.binding.config.identity.clone(),
                 state,
-                body_feedback_available,
+                body_feedback_available: None,
             })
         })
+    }
+
+    pub(super) fn management_status(&self) -> ManagementReport {
+        let body_feedback_available = self
+            .gimbal_attitude
+            .as_ref()
+            .map(|sample| sample().is_some())
+            .or_else(|| self.body_feedback_available());
+        ManagementReport {
+            binding: self.binding.config.identity.clone(),
+            state: self.managed_state(),
+            body_feedback_available,
+        }
     }
 
     /// Read the current body evidence against every bound Walk and Transition mode.

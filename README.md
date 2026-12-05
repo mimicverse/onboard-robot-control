@@ -150,14 +150,10 @@ repository configured as `origin`. Install the Rust toolchain pinned in
 and `libpython3.12.so.1.0`. Set `CPYTHON` to the absolute interpreter path,
 `CARGO_TARGET` to a new build directory and `OUTPUT` to an unused path.
 
-Set `CONTROL_SDK` to the matching
-[SDK archive in Onboard](https://github.com/mimicverse/onboard/blob/39e61e0efb814f0ff6892fb0d8542b79bb639abd/build/inputs/onboard-robot-control-sdk-0.1.0.crate)
-(SHA-256 `134a381dcdc34453bda122c1f79b780609408996dcc96c23e6a9216237b94ac3`).
-For a standalone source rebuild, you can also create a matching SDK archive
-with `cargo package --locked -p onboard-robot-control-sdk` after preparing the
-inputs. Run that command with registry access and set `CONTROL_SDK` to the
-resulting `target/package/onboard-robot-control-sdk-0.1.0.crate`. Use the exact
-SDK archive selected by the release when rebuilding an existing release lock.
+Build the matching Control SDK archive from the same clean checkout as the
+provider. When reproducing a release, use its exact source revision and pinned
+SDK archive. For example, the [v0.2.0 SDK archive](https://github.com/mimicverse/onboard/blob/39e61e0efb814f0ff6892fb0d8542b79bb639abd/build/inputs/onboard-robot-control-sdk-0.1.0.crate)
+has SHA-256 `134a381dcdc34453bda122c1f79b780609408996dcc96c23e6a9216237b94ac3`.
 
 Set `WHEELHOUSE` to a directory containing the three wheels in the
 [Python lock](simulation/mujoco/requirements-linux-x86_64-cp312.txt). Download
@@ -187,11 +183,15 @@ TZ=UTC SOURCE_DATE_EPOCH=1796366605 "$ACTUATOR_BUILD_DIR/bin/python" -m pip --is
 
 The supplier verifies all three wheel hashes. On a first build, run
 `ci/prepare.sh --all` to check and unpack the SDK inputs tracked in Git, then
-run `cargo fetch` with registry access. The supplier build itself uses the
-prepared Cargo cache and wheelhouse offline.
+build the SDK archive in a fresh Cargo target directory and fetch the simulator
+dependencies with registry access. The supplier build itself uses the prepared
+Cargo cache and wheelhouse offline.
 
 ```sh
 ci/prepare.sh --all
+SDK_TARGET=$(mktemp -d)
+cargo package --locked --target-dir "$SDK_TARGET" -p onboard-robot-control-sdk
+CONTROL_SDK="$SDK_TARGET/package/onboard-robot-control-sdk-0.1.0.crate"
 cargo fetch --locked --target x86_64-unknown-linux-gnu --manifest-path simulation/control/Cargo.toml
 python3 ci/build_simulation.py --python "$CPYTHON" --control-sdk "$CONTROL_SDK" \
   --wheelhouse "$WHEELHOUSE" --target-dir "$CARGO_TARGET" --destination "$OUTPUT"

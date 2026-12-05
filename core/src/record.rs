@@ -16,7 +16,7 @@ use std::{
     io,
     path::Path,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const SCHEMA_VERSION: u32 = 1;
@@ -45,6 +45,7 @@ pub(crate) struct Record {
     db: Mutex<Connection>,
     reader: QueryLock<Connection>,
     pending_releases: String,
+    cancel_resets: bool,
     slot_writers: QueryLock<BTreeSet<u64>>,
     feed: Arc<Feed>,
     pub(super) waiters: Waiters,
@@ -56,6 +57,8 @@ struct StoredOperation {
     request: Vec<u8>,
     outcome: Vec<u8>,
 }
+
+const RESET_INTERRUPTED: &str = "original simulation reset was not confirmed before restart";
 
 #[derive(Deserialize)]
 enum RetiredAcquisition {
@@ -216,9 +219,7 @@ impl Record {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(io::Error::other)?;
             drop(statement);
-            let denied = serde_json::to_vec(&Outcome::Denied(
-                "original simulation reset was not confirmed before restart".into(),
-            ))?;
+            let denied = serde_json::to_vec(&Outcome::Denied(RESET_INTERRUPTED.into()))?;
             for (id, request) in pending {
                 if matches!(
                     serde_json::from_slice(&request)?,
@@ -245,6 +246,7 @@ impl Record {
             reader: QueryLock::new(reader)?,
             db: Mutex::new(db),
             pending_releases,
+            cancel_resets,
             slot_writers: QueryLock::new(BTreeSet::new())?,
             feed,
             waiters: Waiters::new()?,
@@ -273,6 +275,115 @@ impl Record {
             });
         }
         Ok(found)
+    }
+
+    pub fn unconfirmed_simulation_reset(
+        &self,
+        grant: &OccupiedGrant,
+        generation: u64,
+    ) -> io::Result<bool> {
+        if !self.cancel_resets || !grant.generation_fenced {
+            return Ok(false);
+        }
+        self.read(None, |db| {
+            let mut statement = db
+                .prepare("SELECT request,outcome FROM operations WHERE source=? AND kind='release'")
+                .map_err(io::Error::other)?;
+            let mut rows = statement.query([&grant.source]).map_err(io::Error::other)?;
+            while let Some(row) = rows.next().map_err(io::Error::other)? {
+                let request: Request =
+                    serde_json::from_slice(&row.get::<_, Vec<u8>>(0).map_err(io::Error::other)?)?;
+                if !matches!(request, Request::Release {
+                    target: ReleaseTarget::CancelLocomotion(target), ..
+                } if target == grant.id)
+                {
+                    continue;
+                }
+                let outcome =
+                    serde_json::from_slice(&row.get::<_, Vec<u8>>(1).map_err(io::Error::other)?)?;
+                if matches!(&outcome, Outcome::Denied(reason) if reason == RESET_INTERRUPTED)
+                    || matches!(outcome, Outcome::Closed {
+                        handed_back: false, device_generation: Some(value), ..
+                    } if value == generation)
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+    }
+
+    pub fn retire_simulation_occupancy(&self, grant: u64, cutoff: Instant) -> io::Result<bool> {
+        let grant = i64::try_from(grant).map_err(io::Error::other)?;
+        let mut db = self.db.lock().unwrap();
+        let Some(budget) = cutoff.checked_duration_since(Instant::now()) else {
+            return Ok(false);
+        };
+        let timeout_ms: i64 = db
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .map_err(io::Error::other)?;
+        let timeout = Duration::from_millis(u64::try_from(timeout_ms).map_err(io::Error::other)?);
+        db.busy_timeout(budget.min(timeout))
+            .map_err(io::Error::other)?;
+        let result = (|| {
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(io::Error::other)?;
+            if Instant::now() >= cutoff {
+                return Ok(false);
+            }
+            let changed = tx.execute(
+            "UPDATE operations SET occupies=0 WHERE id=? AND kind='acquire' AND occupies=1 AND generation_fenced=1",
+            [grant],
+            ).map_err(io::Error::other)?;
+            if changed != 1 {
+                return Err(io::Error::other("missing fenced simulation occupancy"));
+            }
+            if Instant::now() >= cutoff {
+                return Ok(false);
+            }
+            tx.commit().map_err(io::Error::other)?;
+            Ok(true)
+        })();
+        db.busy_timeout(timeout).map_err(io::Error::other)?;
+        result
+    }
+
+    pub fn retired_simulation_handoff(
+        &self,
+        source: &str,
+        grant: u64,
+        outcome: &Outcome,
+        readback: Option<&Readback<'_>>,
+    ) -> io::Result<Option<Outcome>> {
+        if !self.cancel_resets {
+            return Ok(None);
+        }
+        let device_generation = match outcome {
+            Outcome::ManualLocomotionGranted {
+                device_generation, ..
+            } => Some(*device_generation),
+            Outcome::Closed {
+                handed_back: false,
+                device_generation,
+                ..
+            } => *device_generation,
+            _ => return Ok(None),
+        };
+        let id = i64::try_from(grant).map_err(io::Error::other)?;
+        let retired: bool = self.read(readback, |db| {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM operations WHERE id=? AND source=? AND kind='acquire' AND occupies=0 AND generation_fenced=1)",
+                params![id, source],
+                |row| row.get(0),
+            ).map_err(io::Error::other)
+        })?;
+        Ok(retired.then_some(Outcome::Closed {
+            grant,
+            device_generation,
+            handed_back: false,
+            evidence: "original simulation world retired without confirmed handback".into(),
+        }))
     }
 
     pub fn register(&self, source: &str, op: Operation, request: &Request) -> io::Result<Entry> {
@@ -419,17 +530,29 @@ impl Record {
     ) -> io::Result<Outcome> {
         if outcome == Outcome::Pending
             && let Request::Release { target, .. } = request
-            && let Some((
-                _,
-                terminal @ (Outcome::Closed {
-                    handed_back: true, ..
-                }
-                | Outcome::Denied(_)),
-            )) = self.lookup_grant(source, target, readback)?
+            && !self.is_simulation_reset(target)
+            && let Some((grant, saved)) = self.lookup_grant(source, target, readback)?
         {
-            return Ok(terminal);
+            if matches!(
+                saved,
+                Outcome::Closed {
+                    handed_back: true,
+                    ..
+                } | Outcome::Denied(_)
+            ) {
+                return Ok(saved);
+            }
+            if let Some(retired) =
+                self.retired_simulation_handoff(source, grant, &saved, readback)?
+            {
+                return Ok(retired);
+            }
         }
         Ok(outcome)
+    }
+
+    fn is_simulation_reset(&self, target: &ReleaseTarget) -> bool {
+        self.cancel_resets && matches!(target, ReleaseTarget::CancelLocomotion(_))
     }
     pub fn grant(
         &self,
@@ -663,12 +786,30 @@ impl Record {
                 outcome
             };
             cancelled = Self::confirmed_cancel(target, receipt);
-            tx.execute(
-                "INSERT INTO operations(source,kind,number,request,outcome) VALUES(?,'release',?,?,?)",
-                params![source, number.to_string(), serde_json::to_vec(request)?, serde_json::to_vec(receipt)?],
-            ).map_err(io::Error::other)?;
+            let request_bytes = serde_json::to_vec(request)?;
+            let receipt_bytes = serde_json::to_vec(receipt)?;
+            let updated = if self.is_simulation_reset(target) && *receipt != Outcome::Pending {
+                tx.query_row(
+                    "UPDATE operations SET outcome=? WHERE source=? AND kind='release' AND number=? AND request=? AND outcome=? RETURNING id",
+                    params![&receipt_bytes, source, number.to_string(), &request_bytes, serde_json::to_vec(&Outcome::Pending)?],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(io::Error::other)?
+            } else {
+                None
+            };
+            let id = if let Some(id) = updated {
+                id
+            } else {
+                tx.execute(
+                    "INSERT INTO operations(source,kind,number,request,outcome) VALUES(?,'release',?,?,?)",
+                    params![source, number.to_string(), request_bytes, receipt_bytes],
+                ).map_err(io::Error::other)?;
+                tx.last_insert_rowid()
+            };
             if observed {
-                releases.push(tx.last_insert_rowid());
+                releases.push(id);
             }
         }
         if outcome == &Outcome::Pending
@@ -720,6 +861,9 @@ impl Record {
                 let Request::Release { target, .. } = serde_json::from_slice(&body)? else {
                     return Err(io::Error::other("invalid pending release record"));
                 };
+                if self.is_simulation_reset(&target) {
+                    continue;
+                }
                 if target == ReleaseTarget::Grant(id)
                     || target == ReleaseTarget::CancelLocomotion(id)
                     || target == ReleaseTarget::Application(application)

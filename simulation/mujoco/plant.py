@@ -87,7 +87,8 @@ class Plant:
         fleet_joints, home, xyz, quat = initial_pose(Path(pose_path), pose_sha256, scene.joint_order)
         scenario = json.loads(scenario_json)
         expected = {"actuator", "support_geoms", "self_collision", "actuation_delay_steps"}
-        if not isinstance(scenario, dict) or scenario.keys() != expected:
+        if (not isinstance(scenario, dict)
+                or not expected <= scenario.keys() <= expected | {"mode_actuation"}):
             raise ValueError("Invalid simulation scenario fields")
         delay_steps = scenario["actuation_delay_steps"]
         if type(delay_steps) is not int or not 0 <= delay_steps <= sim["decimation"]:
@@ -97,14 +98,108 @@ class Plant:
             spec, fleet_joints, home, xyz, quat,
             scene.actuator_parameters, scenario["actuator"], delay_steps, head_names,
             None if head_json is None else json.loads(head_json),
+            body_joint_backlash_rad=sim.get("body_joint_backlash_rad", 0.0),
+            support_geoms=scenario["support_geoms"],
         )
         if Fraction(str(world.timestep)) * 1_000_000_000 != self.timestep_ns:
             raise ValueError("The MuJoCo model timestep differs from the frozen physics grid")
         self.joints = world.joints
         self._locomotion_scope = list(range(len(fleet_joints)))
         self.joint_limits_rad = world.joint_limits_rad
+        self._mode_actuation = (
+            self._read_mode_actuation(scenario["mode_actuation"], scenario["support_geoms"])
+            if "mode_actuation" in scenario else {}
+        )
+        self._receiver_kp = None
+        self._receiver_active = False
+        self._entry_targets = None
+        self._target_transaction = None
         self._off = np.ones(len(self.joints), dtype=bool)
         self._target = world.snapshot().joint_positions_rad.copy()
+
+    def _read_mode_actuation(self, modes, support_geoms):
+        gains = {"kp_fw", "kd_fw"}
+        required = gains | {"delay_steps"}
+        if not isinstance(modes, dict) or not modes:
+            raise ValueError("Mode actuation must be keyed by Control mode")
+        for name, entry in modes.items():
+            if (not isinstance(name, str) or not name.strip()
+                    or not isinstance(entry, dict)
+                    or not required <= entry.keys() <= required | {
+                        "receiver_mode", "vin", "contacts", "entry_targets_rad",
+                    }
+                    or type(entry["delay_steps"]) is not int
+                    or not 0 <= entry["delay_steps"] <= self.substeps):
+                raise ValueError("Invalid mode gains or actuation delay")
+            if "vin" in entry and (
+                type(entry["vin"]) not in (int, float) or not 5.5 <= entry["vin"] <= 8.2
+            ):
+                raise ValueError("Invalid mode supply voltage")
+            contacts = entry.get("contacts")
+            if "contacts" in entry and (
+                not isinstance(contacts, dict)
+                or contacts.keys() != {"support_geoms", "ccd_iterations", "multi_ccd"}
+                or not isinstance(contacts["support_geoms"], list)
+                or not all(isinstance(geom, str) and geom in support_geoms
+                           for geom in contacts["support_geoms"])
+                or len(set(contacts["support_geoms"])) != len(contacts["support_geoms"])
+                or type(contacts["ccd_iterations"]) is not int
+                or contacts["ccd_iterations"] <= 0
+                or type(contacts["multi_ccd"]) is not bool
+            ):
+                raise ValueError("Invalid mode contact settings")
+            if any(type(entry[gain]) is not int or not 0 <= entry[gain] <= 254 for gain in gains):
+                raise ValueError("Invalid firmware gain")
+        prepared = {}
+        for name, entry in modes.items():
+            receiver_kp = None
+            if "receiver_mode" in entry:
+                receiver_name = entry["receiver_mode"]
+                if (not isinstance(receiver_name, str) or receiver_name == name
+                        or receiver_name not in modes):
+                    raise ValueError("Invalid receiver mode")
+                receiver = modes[receiver_name]
+                if receiver["kd_fw"] != entry["kd_fw"]:
+                    raise ValueError("An enabled handoff requires a shared derivative gain")
+                source_kp, receiver_kp = entry["kp_fw"], receiver["kp_fw"]
+                effective = source_kp * (receiver_kp / source_kp) if source_kp else 0
+                if effective != receiver_kp:
+                    raise ValueError("Receiver gain cannot be represented by the enabled controller")
+            targets = (
+                self._entry_targets_for(entry["entry_targets_rad"])
+                if "entry_targets_rad" in entry else None
+            )
+            prepared[name] = (entry, receiver_kp, targets)
+        return prepared
+
+    def _entry_targets_for(self, targets):
+        count = len(self._locomotion_scope)
+        names = self.joints[:count]
+        if not isinstance(targets, dict) or targets.keys() != set(names):
+            raise ValueError("Entry targets must match the locomotion joint names")
+        values = [targets[name] for name in names]
+        if not all(
+            type(value) in (int, float) and low <= value <= high
+            for value, (low, high) in zip(values, self.joint_limits_rad[:count], strict=True)
+        ):
+            raise ValueError("Entry targets must stay within the physical joint limits")
+        return values
+
+    def select_mode(self, mode: str | None) -> None:
+        if not self._mode_actuation:
+            return
+        if not self._off.all():
+            raise RuntimeError("Mode actuation can change only with torque off")
+        if mode is None:
+            settings, receiver_kp, targets = None, None, None
+        else:
+            if mode not in self._mode_actuation:
+                raise ValueError(f"Missing actuation for tracking mode {mode!r}")
+            settings, receiver_kp, targets = self._mode_actuation[mode]
+        self._world.select_actuation(settings, self._target)
+        self._receiver_kp = receiver_kp
+        self._receiver_active = False
+        self._entry_targets = targets
 
     @staticmethod
     def _configure_contacts(spec, support_geoms, self_collision):
@@ -131,24 +226,54 @@ class Plant:
         return self._world.ground_plane(name)
 
     def hold(self, indices: list[int], positions: list[float]) -> None:
+        self._target_transaction = None
         self._target[indices] = positions
         self._world.prime(self._target)
         self._off[indices] = False
 
-    def set_target(self, indices: list[int], positions: list[float]) -> None:
+    def enable_target_trace(self, capacity: int) -> None:
+        self._world.enable_target_trace(capacity)
+
+    def target_trace_json(self) -> str:
+        return self._world.target_trace_json()
+
+    def set_target(self, indices: list[int], positions: list[float], receiver: bool = False,
+                   transaction=None) -> None:
         if self._off[indices].any():
             raise RuntimeError("A position target requires an enabled actuator")
+        cycle = self._world.begin_target_trace(transaction) if transaction is not None else None
+        if receiver:
+            if self._receiver_kp is None or indices != self._locomotion_scope:
+                raise RuntimeError("Receiver gains require the selected locomotion mode and scope")
+            if not self._receiver_active:
+                self._world.set_body_kp(self._receiver_kp)
+                self._receiver_active = True
         self._target[indices] = positions
+        self._target_transaction = transaction
+        if cycle is not None:
+            self._world.finish_target_trace(cycle, self._target, receiver)
 
     def tick(self, tracking_indices: list[int] | None = None) -> None:
-        self._world.advance(self._target, self._off, tracking_indices == self._locomotion_scope)
+        tracking = tracking_indices == self._locomotion_scope
+        if tracking and self._entry_targets is not None:
+            seeded = self._target.copy()
+            seeded[self._locomotion_scope] = self._entry_targets
+            self._world.prime(seeded)
+            self._entry_targets = None
+        self._world.advance(self._target, self._off, tracking, self._target_transaction)
 
     def return_to_stand(self) -> None:
         if not self._off.all():
             raise RuntimeError("The simulation can return to its stand only with torque off")
         self._target[:] = self._world.return_to_stand()
 
+    def verify_fresh_world(self) -> None:
+        if not self._off.all() or self._world.snapshot().step != 0:
+            raise RuntimeError("The simulation world has already been used")
+        self._world.verify_initial_stand()
+
     def disable(self) -> None:
+        self._target_transaction = None
         self._off[:] = True
         self._world.disable_torque(self._off)
 
@@ -168,3 +293,6 @@ class Plant:
             snapshot.forward_world.tolist(),
             snapshot.root_orientation_wxyz.tolist(),
         )
+
+    def sample_with_encoder(self):
+        return self.sample(), self._world.encoder_feedback()

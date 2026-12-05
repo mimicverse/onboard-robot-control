@@ -53,7 +53,11 @@ struct Observe {
 }
 
 impl PolicyState for Observe {
-    fn advance(&mut self, observation: PolicyObservation<'_>, state: &mut [f64]) -> io::Result<()> {
+    fn advance(
+        &mut self,
+        observation: PolicyObservation<'_>,
+        state: &mut [f64],
+    ) -> io::Result<onboard_robot_control_sdk::MotionStage> {
         if self.reject_state {
             return Err(io::Error::other("fixture-only state error"));
         }
@@ -69,7 +73,8 @@ impl PolicyState for Observe {
         fs::write(
             self.path.join(format!("advance-{}", observation.sequence)),
             format!("{:?}", observation.previous_action.unwrap_or_default()),
-        )
+        )?;
+        Ok(onboard_robot_control_sdk::MotionStage::Actor)
     }
 }
 
@@ -134,7 +139,7 @@ impl ControlPolicy for Replay {
                 seq as f64
             };
             step.raw_action.copy_from_slice(&[raw, i as f64]);
-            *step.prefix = Some(if case == Some("older-prefix") && i == 1 {
+            step.control.prefix = Some(if case == Some("older-prefix") && i == 1 {
                 PrefixRequirement::ObservedState
             } else {
                 PrefixRequirement::Any

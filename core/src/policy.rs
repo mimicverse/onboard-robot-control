@@ -14,7 +14,7 @@ use crate::{
 use onboard_hardware_sdk::joint;
 use onboard_robot_control_sdk::{
     AdoptedSlot, BodyObservation, ControlPolicy, DeviceTransaction, FragmentOutput, JointFeedback,
-    PolicyObservation, PolicySnapshot, PrefixRequirement, Sample,
+    MotionStage, PolicyObservation, PolicySnapshot, PrefixRequirement, Sample, StepControl,
 };
 use std::{
     collections::VecDeque,
@@ -118,14 +118,16 @@ struct Workspace {
     state: Vec<f64>,
     adopted: Vec<AdoptedSlot>,
     previous_action: Vec<f64>,
+    previous_targets: Vec<f64>,
     positions: Vec<f64>,
     actions: Vec<f64>,
-    scopes: Vec<Option<PrefixRequirement>>,
+    control: Vec<StepControl>,
 }
 
 struct Job {
     slot: usize,
     sequence: u64,
+    stage: MotionStage,
     target: Arc<Target>,
     elapsed: Duration,
     remaining_slots: u32,
@@ -179,19 +181,21 @@ fn evaluate(
         adopted: &work.adopted,
         previous_action: (!work.previous_action.is_empty())
             .then_some(work.previous_action.as_slice()),
+        previous_targets_rad: &work.previous_targets,
         cutoff: job.cutoff,
         deadline: job.deadline,
     };
     let snapshot = PolicySnapshot {
         observation,
         state: &work.state,
+        stage: job.stage,
     };
     let mut output = FragmentOutput::new(
         feedback.joint_count(),
         &mut work.positions,
         action_width,
         &mut work.actions,
-        &mut work.scopes,
+        &mut work.control,
     );
     policy
         .evaluate(snapshot, &mut output)
@@ -273,10 +277,10 @@ impl Fragment {
         if let Some(reason) = self.failure {
             return if offset == 0 { Err(reason) } else { Ok(None) };
         }
-        let Some(Some(scope)) = self.work.scopes.get(offset) else {
+        let Some(scope) = self.work.control.get(offset).and_then(|step| step.prefix) else {
             return Ok(None);
         };
-        match *scope {
+        match scope {
             PrefixRequirement::PreviousAdoption(tx) if prefix.predecessor != Some(tx) => {
                 return Err("policy candidate has no confirmed predecessor");
             }
@@ -316,6 +320,7 @@ pub(super) struct StepSelection {
 pub(super) struct PreparedStep {
     pub command: joint::FleetCommand,
     pub selection: Option<StepSelection>,
+    pub control: StepControl,
 }
 
 pub struct Tracking {
@@ -333,6 +338,7 @@ pub struct Tracking {
     playback: Option<PlaybackGuard>,
     action_width: usize,
     previous_action: Vec<f64>,
+    previous_targets: Vec<f64>,
     goals: Vec<Vec<joint::Goal>>,
     goal_template: Vec<joint::Goal>,
 }
@@ -383,9 +389,10 @@ impl Tracking {
                 state: initialized(config.snapshot_words, 0.0)?,
                 adopted: reserved(horizon)?,
                 previous_action: reserved(action_width)?,
+                previous_targets: reserved(axis_count)?,
                 positions: initialized(width, f64::NAN)?,
                 actions: initialized(actions, f64::NAN)?,
-                scopes: initialized(horizon, None)?,
+                control: initialized(horizon, StepControl::default())?,
             });
         }
         let goal_slots = if scheduler.manual() {
@@ -474,17 +481,21 @@ impl Tracking {
                                 adopted: &job.work.adopted,
                                 previous_action: (!job.work.previous_action.is_empty())
                                     .then_some(job.work.previous_action.as_slice()),
+                                previous_targets_rad: &job.work.previous_targets,
                                 cutoff: job.cutoff,
                                 deadline: job.deadline,
                             };
-                            if state.advance(observation, &mut job.work.state).is_err() {
-                                publish_result(
-                                    &reply,
-                                    &stream,
-                                    job,
-                                    Some("policy state preparation failed for the slot"),
-                                );
-                                continue;
+                            match state.advance(observation, &mut job.work.state) {
+                                Ok(stage) => job.stage = stage,
+                                Err(_) => {
+                                    publish_result(
+                                        &reply,
+                                        &stream,
+                                        job,
+                                        Some("policy state preparation failed for the slot"),
+                                    );
+                                    continue;
+                                }
                             }
                         }
                         if let Some(compute) = &compute {
@@ -523,6 +534,7 @@ impl Tracking {
                 playback,
                 action_width,
                 previous_action: reserved(action_width)?,
+                previous_targets: reserved(axis_count)?,
                 goals,
                 goal_template,
             },
@@ -544,12 +556,18 @@ impl Tracking {
             transaction,
         });
         self.previous_action.clear();
+        self.previous_targets.clear();
         if let Some(selection) = selection {
             let work = &self.waiting[selection.fragment].work;
             self.previous_action.extend_from_slice(slot_values(
                 &work.actions,
                 selection.offset,
                 self.action_width,
+            ));
+            self.previous_targets.extend_from_slice(slot_values(
+                &work.positions,
+                selection.offset,
+                self.goal_template.len(),
             ));
             if let Some(playback) = &mut self.playback {
                 playback.confirm(&work.positions);
@@ -611,8 +629,11 @@ impl Tracking {
             work.previous_action.clear();
             work.previous_action
                 .extend_from_slice(&self.previous_action);
+            work.previous_targets.clear();
+            work.previous_targets
+                .extend_from_slice(&self.previous_targets);
             work.state.fill(f64::NAN);
-            work.scopes.fill(None);
+            work.control.fill(StepControl::default());
             work.positions.fill(f64::NAN);
             work.actions.fill(f64::NAN);
             let last_slot = end
@@ -628,6 +649,7 @@ impl Tracking {
                 .try_send(Job {
                     slot,
                     sequence: current.observation,
+                    stage: MotionStage::Actor,
                     target: Arc::clone(&current.target),
                     elapsed: current.elapsed,
                     remaining_slots: current.remaining_slots,
@@ -749,6 +771,11 @@ impl Tracking {
         }
         Ok(PreparedStep {
             command: joint::FleetCommand::Positions(goals),
+            control: selected
+                .as_ref()
+                .map_or_else(StepControl::default, |selection| {
+                    self.waiting[selection.fragment].work.control[selection.offset]
+                }),
             selection: selected,
         })
     }

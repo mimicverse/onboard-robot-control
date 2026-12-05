@@ -203,6 +203,7 @@ fn main() -> io::Result<()> {
                 stop_confirmation: onboard_robot_control_core::FleetStopConfirmation {
                     minimum_duration: Duration::from_millis(1),
                     max_sample_gap: Duration::from_millis(400),
+                    cancel_settlement_max_wait: None,
                 },
             }),
             sources: [(

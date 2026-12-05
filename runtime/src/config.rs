@@ -487,6 +487,21 @@ impl<Policy, Setup> Control<FleetModeInput<Policy>, FleetDevice<Setup>> {
         self.device.stop_confirmation
     }
 
+    pub(super) fn tracking_policies(&self) -> Vec<FleetTrackingPolicy<&Policy>> {
+        self.modes
+            .iter()
+            .filter_map(|mode| {
+                let tracking = mode.tracking.as_ref()?;
+                Some(FleetTrackingPolicy {
+                    name: mode.name.clone(),
+                    period: tracking.period,
+                    slots: tracking.slots,
+                    policy: &tracking.policy,
+                })
+            })
+            .collect()
+    }
+
     pub(super) fn qualify_fleet(
         self,
         joints: Vec<(String, JointRange)>,
