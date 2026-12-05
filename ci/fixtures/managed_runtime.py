@@ -412,13 +412,14 @@ def recovery(rig, notifier, *, announce=True, fill_notify_queue=False, settlemen
     rig.crash()
     queued = 0
     if fill_notify_queue:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK) as sender:
-            while True:
+        # A single sender can exhaust its send buffer before the supervisor queue fills.
+        while True:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK) as sender:
                 try:
                     sender.sendto(b"fixture queue entry", notifier.getsockname())
                 except BlockingIOError:
                     break
-                queued += 1
+            queued += 1
         assert queued > 0
     replacement = start(rig, notifier, cfg, "NeedsSettlement", announce=announce,
                         wait_for_ready=not fill_notify_queue, settlement_only=settlement_only)

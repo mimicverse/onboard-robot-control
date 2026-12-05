@@ -31,19 +31,21 @@ pub use binding::{
 pub use body::{BodyFeedback, TransitionInput, WalkAcceleration, WalkInput};
 pub use device::{
     Device as ManagedHardware, FleetCancelReset, FleetHandbackNotice, FleetStopRead, FleetStopTime,
-    read_host_stop,
+    ResetProgress, read_host_stop,
 };
 pub use stop_window::FleetStopConfirmation;
 
 use device::Device;
 use grant::GateState;
-use onboard_hardware_sdk::joint::FleetControl;
-use onboard_robot_control_sdk::{Deadline, ReleaseTarget, monotonic_ns};
+use onboard_hardware_sdk::{Transaction, joint::FleetControl};
+use onboard_robot_control_sdk::{
+    ActuationPhase, Deadline, ManagementReport, ReleaseTarget, monotonic_ns,
+};
 use record::Record;
 use std::{
     io,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
     thread::{self, JoinHandle, Thread},
     time::{Duration, Instant},
 };
@@ -61,6 +63,8 @@ pub struct Core<B: Device> {
     stop_read: B::StopRead,
     fleet_handback: Option<Arc<FleetHandbackNotice>>,
     fleet_cancel_reset: Option<FleetCancelReset<B::Revocation>>,
+    fleet_dynamics: Option<FleetDynamics<B>>,
+    simulation_observations: Option<SimulationObservations>,
     revoke: B::Revocation,
     policy_workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
     workers: Mutex<Vec<JoinHandle<()>>>,
@@ -69,10 +73,29 @@ pub struct Core<B: Device> {
     next_connection: std::sync::atomic::AtomicU64,
 }
 
-struct DeviceProjections<StopRead, Revocation> {
-    stop_read: StopRead,
+/// Simulation-only dynamics on the acquisition and original submission paths.
+pub struct FleetDynamics<B> {
+    pub select_mode: fn(&mut B, Option<&str>, Instant) -> io::Result<()>,
+    pub prepare_actuation: fn(&mut B, Transaction, Instant, ActuationPhase) -> io::Result<()>,
+    pub verify_fresh_world: fn(&B, &str) -> io::Result<Instant>,
+    pub observations: fn(&B) -> SimulationObservations,
+    pub refresh_standby_body: fn(&mut B) -> bool,
+    pub capture_confirmation:
+        Option<fn(&mut B, &onboard_hardware_sdk::joint::FleetReceipt, Deadline)>,
+}
+
+pub struct SimulationObservationCallbacks {
+    pub status: Box<dyn Fn() -> io::Result<ManagementReport> + Send + Sync>,
+    pub refresh_standby_body: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
+pub type SimulationObservations = Arc<RwLock<Option<SimulationObservationCallbacks>>>;
+
+struct DeviceProjections<B: Device> {
+    stop_read: B::StopRead,
     fleet_handback: Option<Arc<FleetHandbackNotice>>,
-    fleet_cancel_reset: Option<FleetCancelReset<Revocation>>,
+    fleet_cancel_reset: Option<FleetCancelReset<B::Revocation>>,
+    fleet_dynamics: Option<FleetDynamics<B>>,
     body_observations: Option<observation::BodySource>,
     gimbal_attitude: Option<gimbal::GimbalAttitudeSource>,
 }
@@ -126,6 +149,28 @@ impl<B: FleetControl + Send + 'static> Core<B> {
         cancel_reset: Option<FleetCancelReset<B::Revocation>>,
         body_observations: bool,
     ) -> io::Result<Arc<Self>> {
+        Self::open_managed_fleet_with_dynamics(
+            binding,
+            record_path,
+            open_fleet,
+            notice,
+            (cancel_reset, None),
+            body_observations,
+        )
+    }
+
+    /// Open a simulation Fleet with cancellation and mode selection hooks.
+    pub fn open_managed_fleet_with_dynamics(
+        binding: RunBinding,
+        record_path: &Path,
+        open_fleet: impl FnOnce() -> io::Result<(B, FleetStopRead<B>)>,
+        notice: Option<Arc<FleetHandbackNotice>>,
+        (cancel_reset, dynamics): (
+            Option<FleetCancelReset<B::Revocation>>,
+            Option<FleetDynamics<B>>,
+        ),
+        body_observations: bool,
+    ) -> io::Result<Arc<Self>> {
         if notice.is_some() && cancel_reset.is_some() {
             return Err(invalid(
                 "Fleet cancellation requires a single device completion path",
@@ -152,6 +197,7 @@ impl<B: FleetControl + Send + 'static> Core<B> {
                 stop_read,
                 fleet_handback: notice,
                 fleet_cancel_reset: cancel_reset,
+                fleet_dynamics: dynamics,
                 body_observations: body_source,
                 gimbal_attitude: None,
             },
@@ -163,6 +209,42 @@ impl<B: FleetControl + Send + 'static> Core<B> {
 }
 
 impl<B: Device> Core<B> {
+    /// Connect the assembled simulation's read-only observations after startup qualification.
+    pub fn publish_simulation_observations(self: &Arc<Self>) {
+        if let Some(observations) = &self.simulation_observations {
+            let core = Arc::downgrade(self);
+            let refresh_core = core.clone();
+            *observations.write().unwrap() = Some(SimulationObservationCallbacks {
+                status: Box::new(move || {
+                    core.upgrade()
+                        .map(|core| core.management_status())
+                        .ok_or_else(|| io::ErrorKind::BrokenPipe.into())
+                }),
+                refresh_standby_body: Box::new(move || {
+                    refresh_core.upgrade().is_some_and(|core| {
+                        let Ok(mut fleet) = core.ordinary.try_lock() else {
+                            return false;
+                        };
+                        // Keep the ordinary owner across the read, but never hold
+                        // the gate across it. Acquisition prepares its own frame.
+                        core.managed_state() == onboard_robot_control_sdk::ManagedState::Standby
+                            && core
+                                .fleet_dynamics
+                                .as_ref()
+                                .is_some_and(|hooks| (hooks.refresh_standby_body)(&mut fleet))
+                    })
+                }),
+            });
+        }
+    }
+
+    /// Wait for outstanding observation reads before dropping the host.
+    pub fn revoke_simulation_observations(&self) {
+        if let Some(observations) = &self.simulation_observations {
+            observations.write().unwrap().take();
+        }
+    }
+
     /// The installed identity used to authorize observation sockets.
     pub fn observation_binding(&self) -> &str {
         &self.binding.config.identity
@@ -172,7 +254,7 @@ impl<B: Device> Core<B> {
         binding: RunBinding,
         ordinary: B,
         revoke: B::Revocation,
-        projections: DeviceProjections<B::StopRead, B::Revocation>,
+        projections: DeviceProjections<B>,
         joints: Vec<BoundJoint>,
         boot: String,
         record_path: &Path,
@@ -184,6 +266,10 @@ impl<B: Device> Core<B> {
             projections.fleet_cancel_reset.is_some(),
         )?;
         let unresolved = record.occupied()?;
+        let simulation_observations = projections
+            .fleet_dynamics
+            .as_ref()
+            .map(|hooks| (hooks.observations)(&ordinary));
         let core = Arc::new(Self {
             binding,
             joints,
@@ -197,6 +283,8 @@ impl<B: Device> Core<B> {
             stop_read: projections.stop_read,
             fleet_handback: projections.fleet_handback,
             fleet_cancel_reset: projections.fleet_cancel_reset,
+            fleet_dynamics: projections.fleet_dynamics,
+            simulation_observations,
             policy_workers: Mutex::new(Vec::new()),
             workers: Mutex::default(),
             revoke,
@@ -221,7 +309,7 @@ impl<B: Device> Core<B> {
     pub fn join_workers(&self) -> io::Result<()> {
         {
             let gate = self.gate.lock().unwrap();
-            if gate.admitting || !matches!(gate.phase, grant::Gate::Free) || gate.operations != 0 {
+            if !gate.shutdown_complete() {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
         }

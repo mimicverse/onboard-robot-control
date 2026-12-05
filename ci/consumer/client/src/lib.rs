@@ -30,7 +30,7 @@ impl ControlPolicy for PlaybackOverstep {
         for (target, point) in step.positions_rad.iter_mut().zip(&waypoints[0].positions) {
             *target = point.rad + offset;
         }
-        *step.prefix = Some(PrefixRequirement::Any);
+        step.control.prefix = Some(PrefixRequirement::Any);
         Ok(())
     }
 }
@@ -66,7 +66,7 @@ impl ControlPolicy for Tracking {
                 * self.gain;
         }
         let prior = observation.adopted.last().map(|slot| slot.transaction);
-        *step.prefix = Some(match self.requirement {
+        step.control.prefix = Some(match self.requirement {
             Requirement::Any => PrefixRequirement::Any,
             Requirement::Previous => {
                 prior.map_or(PrefixRequirement::Any, PrefixRequirement::PreviousAdoption)

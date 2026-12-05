@@ -4,7 +4,7 @@
 pub mod motion_qualification;
 
 use onboard_robot_control_locomotion::{
-    ACTIONS, Joint, JointGoalRange, LocomotionPolicy, OBSERVATIONS, Runtime, TransitionDirection,
+    ACTIONS, Joint, JointGoalRange, LocomotionPolicy, Runtime, SettlingLimits, TransitionDirection,
     TransitionLimits, TransitionSource, WalkEntry,
 };
 use onboard_robot_control_runtime::{
@@ -56,7 +56,20 @@ struct VelocityProfile {
     yaw_rad_per_s: [f64; 2],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     manual_acceleration: Option<WalkAcceleration>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    delay_actor_body_one_tick: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    min_home_gravity_alignment: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    home_ramp: Option<HomeRampProfile>,
     entry: WalkEntry,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct HomeRampProfile {
+    duration: Duration,
+    bypass_error_rad: f64,
 }
 
 impl VelocityProfile {
@@ -136,11 +149,22 @@ struct JointMapping {
 }
 
 #[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct TerminalProfile {
-    receiver_mode: String,
-    duration: Duration,
-    compensation: f64,
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum TerminalProfile {
+    FixedPose {
+        receiver_mode: String,
+        duration: Duration,
+        compensation: f64,
+    },
+    EndpointHold {
+        settling: SettlingLimits,
+    },
+    ReceiverHandoff {
+        receiver_mode: String,
+        duration: Duration,
+        settling: SettlingLimits,
+        standing_joint_error_rad: f64,
+    },
 }
 
 pub struct LocomotionMode<'a> {
@@ -175,7 +199,8 @@ impl RunInputs {
             if Instant::now() >= deadline {
                 return Err(io::ErrorKind::TimedOut.into());
             }
-            let policy = mode.profile.load(&self.runtime, joints)?;
+            let mut policy = mode.profile.load(&self.runtime, joints)?;
+            mode.bind_motion_phases(&mut policy)?;
             if loaded.insert(mode.name.to_owned(), policy).is_some() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -184,9 +209,9 @@ impl RunInputs {
             }
         }
         for mode in modes {
-            if let Some((terminal, receiver)) = mode.terminal_receiver(modes)? {
+            if let Some(receiver) = mode.receiver(modes)? {
                 let mut policy = loaded.remove(mode.name).expect("loaded locomotion mode");
-                mode.bind_terminal(&mut policy, terminal, &loaded[receiver.name])?;
+                mode.bind_receiver(&mut policy, &loaded[receiver.name])?;
                 loaded.insert(mode.name.to_owned(), policy);
             }
         }
@@ -247,6 +272,18 @@ pub fn missing_setup() -> io::Error {
 }
 
 impl LocomotionProfile {
+    pub fn max_observation_age(&self) -> Duration {
+        self.max_observation_age
+    }
+
+    /// The receiving policy whose actuator settings must be supported at runtime.
+    pub fn receiver_handoff_mode(&self) -> Option<&str> {
+        match &self.terminal {
+            Some(TerminalProfile::ReceiverHandoff { receiver_mode, .. }) => Some(receiver_mode),
+            _ => None,
+        }
+    }
+
     pub fn reference_kind(&self) -> ReferenceKind {
         match self.command {
             CommandProfile::Velocity(_) => ReferenceKind::Walk,
@@ -316,10 +353,15 @@ impl LocomotionProfile {
                 self.inference_threads,
             ),
         }?;
-        policy.with_goal_ranges(&ranges)
+        let delay_body = matches!(&self.command, CommandProfile::Velocity(profile)
+            if profile.delay_actor_body_one_tick);
+        policy
+            .with_actor_body_delay(delay_body)
+            .with_goal_ranges(&ranges)
     }
 
     pub fn prepare(self, inputs: &RunInputs, policy: LocomotionPolicy) -> io::Result<FleetPolicy> {
+        let snapshot_words = policy.snapshot_words();
         let evaluator = Arc::new(policy);
         let state = Arc::clone(&evaluator);
         let (reference, acceleration) = match self.command {
@@ -340,7 +382,7 @@ impl LocomotionProfile {
             PolicyEvaluation {
                 evaluator,
                 new_state: Some(Box::new(move || state.new_state())),
-                snapshot_words: OBSERVATIONS,
+                snapshot_words,
                 action_words: ACTIONS,
             },
             reference,
@@ -359,19 +401,33 @@ impl LocomotionProfile {
 }
 
 impl<'a> LocomotionMode<'a> {
-    fn terminal_receiver<'m>(
-        &self,
-        modes: &'m [Self],
-    ) -> io::Result<Option<(&'a TerminalProfile, &'m Self)>> {
-        let Some(terminal) = &self.profile.terminal else {
-            return Ok(None);
+    fn bind_motion_phases(&self, policy: &mut LocomotionPolicy) -> io::Result<()> {
+        if let CommandProfile::Velocity(velocity) = &self.profile.command {
+            if let Some(alignment) = velocity.min_home_gravity_alignment {
+                policy.bind_velocity_orientation(alignment)?;
+            }
+            if let Some(ramp) = &velocity.home_ramp {
+                policy.bind_home_ramp(self.period, ramp.duration, ramp.bypass_error_rad)?;
+            }
+        }
+        if let Some(TerminalProfile::EndpointHold { settling }) = &self.profile.terminal {
+            policy.bind_endpoint_hold(*settling)?;
+        }
+        Ok(())
+    }
+
+    fn receiver<'m>(&self, modes: &'m [Self]) -> io::Result<Option<&'m Self>> {
+        let name = match &self.profile.terminal {
+            Some(
+                TerminalProfile::FixedPose { receiver_mode, .. }
+                | TerminalProfile::ReceiverHandoff { receiver_mode, .. },
+            ) => receiver_mode,
+            _ => return Ok(None),
         };
-        let mut matches = modes
-            .iter()
-            .filter(|mode| mode.name == terminal.receiver_mode);
+        let mut matches = modes.iter().filter(|mode| mode.name == name.as_str());
         let receiver = matches.next().filter(|mode| mode.name != self.name);
         match (receiver, matches.next()) {
-            (Some(receiver), None) => Ok(Some((terminal, receiver))),
+            (Some(receiver), None) => Ok(Some(receiver)),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Terminal locomotion requires a distinct, uniquely named receiving mode",
@@ -379,19 +435,33 @@ impl<'a> LocomotionMode<'a> {
         }
     }
 
-    fn bind_terminal(
+    fn bind_receiver(
         &self,
-        walk: &mut LocomotionPolicy,
-        terminal: &TerminalProfile,
+        policy: &mut LocomotionPolicy,
         receiver: &LocomotionPolicy,
     ) -> io::Result<()> {
-        walk.bind_terminal(
-            receiver,
-            self.period,
-            self.slots,
-            terminal.duration,
-            terminal.compensation,
-        )
+        match &self.profile.terminal {
+            Some(TerminalProfile::FixedPose {
+                duration,
+                compensation,
+                ..
+            }) => policy.bind_terminal(receiver, self.period, self.slots, *duration, *compensation),
+            Some(TerminalProfile::ReceiverHandoff {
+                duration,
+                settling,
+                standing_joint_error_rad,
+                ..
+            }) => policy.bind_receiver_handoff(
+                receiver,
+                *duration,
+                *settling,
+                *standing_joint_error_rad,
+            ),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "The terminal rule does not accept a receiving policy",
+            )),
+        }
     }
 
     pub fn check<Attitude>(
@@ -407,11 +477,11 @@ impl<'a> LocomotionMode<'a> {
         let runtime = Runtime::open(&runtime)?;
         let profile = self.profile;
         let mut walk = profile.load(&runtime, joints)?;
+        self.bind_motion_phases(&mut walk)?;
         let names = joints
             .iter()
             .map(|(name, _)| name.as_str())
             .collect::<Vec<_>>();
-        walk.validate_layout(&names, OBSERVATIONS, ACTIONS)?;
         let model_sha256 = walk
             .model_sha256()
             .map(str::to_owned)
@@ -425,9 +495,10 @@ impl<'a> LocomotionMode<'a> {
             "gravity_norm_tolerance": setup.gravity_norm_tolerance,
             "onnx_runtime_sha256": runtime_sha256,
         });
-        if let Some((terminal, receiver)) = self.terminal_receiver(peers)? {
-            let receiving = receiver.profile.load(&runtime, joints)?;
-            self.bind_terminal(&mut walk, terminal, &receiving)?;
+        if let Some(receiver) = self.receiver(peers)? {
+            let mut receiving = receiver.profile.load(&runtime, joints)?;
+            receiver.bind_motion_phases(&mut receiving)?;
+            self.bind_receiver(&mut walk, &receiving)?;
             let reference_sha256 = match &receiver.profile.command {
                 CommandProfile::Transition { transition } => {
                     Some(file_digest(&installed_asset(&transition.reference)?)?)
@@ -442,6 +513,7 @@ impl<'a> LocomotionMode<'a> {
                 "reference_sha256": reference_sha256,
             });
         }
+        walk.validate_layout(&names, walk.snapshot_words(), ACTIONS)?;
         let bytes = serde_json::to_vec(&settings).map_err(io::Error::other)?;
         Ok(CheckedPolicy {
             model_sha256,

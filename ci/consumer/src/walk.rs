@@ -76,7 +76,7 @@ impl ControlPolicy for Probe {
                 .map_or(0.0, |previous| previous[0] * 0.5);
         step.positions_rad[0] = target;
         step.raw_action[0] = target;
-        *step.prefix = Some(PrefixRequirement::Any);
+        step.control.prefix = Some(PrefixRequirement::Any);
         Ok(())
     }
 }

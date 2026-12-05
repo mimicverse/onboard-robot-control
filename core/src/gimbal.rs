@@ -179,6 +179,7 @@ where
                 stop_read: (),
                 fleet_handback: None,
                 fleet_cancel_reset: None,
+                fleet_dynamics: None,
                 body_observations: None,
                 gimbal_attitude: attitude,
             },

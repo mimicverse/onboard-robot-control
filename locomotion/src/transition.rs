@@ -57,7 +57,8 @@ struct Bank {
     reset_validation: Resets,
     poses: [Pose; 2],
     body_reference: Vec<Point>,
-    gorilla_home: GorillaHome,
+    #[serde(rename = "gorilla_home")]
+    quadrupedal_home: QuadrupedalHome,
 }
 
 #[derive(Deserialize)]
@@ -73,7 +74,7 @@ struct Resets {
 }
 
 #[derive(Deserialize)]
-struct GorillaHome {
+struct QuadrupedalHome {
     joint_positions: BTreeMap<String, f64>,
     hold_joint_targets: BTreeMap<String, f64>,
 }
@@ -105,7 +106,9 @@ struct Timing {
 pub(super) struct Motion {
     pub schedule: TransitionSchedule,
     pub tail: Duration,
-    reverse: bool,
+    pub endpoint: Duration,
+    pub onset_deadline: Duration,
+    pub reverse: bool,
     settle_s: f32,
     duration_s: f32,
     points: Vec<Point>,
@@ -121,6 +124,8 @@ pub(super) struct Motion {
 pub(super) struct Material {
     pub motion: Motion,
     entry: BTreeMap<String, f64>,
+    standing: BTreeMap<String, f64>,
+    reset_targets: BTreeMap<String, f64>,
     home: BTreeMap<String, f64>,
     offset: BTreeMap<String, f64>,
 }
@@ -209,6 +214,11 @@ impl Material {
         if standing.body.phase != 0.0 || gorilla.body.phase != 1.0 {
             return Err(invalid("transition endpoint phases must be zero and one"));
         }
+        let reset_targets = if reverse {
+            gorilla.reset_joint_targets.clone()
+        } else {
+            standing.reset_joint_targets
+        };
         let (points, entry, offset) = if reverse {
             (
                 vec![standing.body, gorilla.body],
@@ -219,8 +229,8 @@ impl Material {
             let points = std::mem::take(&mut bank.body_reference);
             (
                 points,
-                standing.joint_positions,
-                bank.gorilla_home.hold_joint_targets,
+                standing.joint_positions.clone(),
+                bank.quadrupedal_home.hold_joint_targets,
             )
         };
         let last = points.len().saturating_sub(1);
@@ -259,6 +269,8 @@ impl Material {
             motion: Motion {
                 schedule: TransitionSchedule { period, slots },
                 tail,
+                endpoint,
+                onset_deadline: deadline,
                 reverse,
                 settle_s: settle.as_secs_f32(),
                 duration_s: movement.as_secs_f32(),
@@ -273,7 +285,9 @@ impl Material {
                     .map(|ActiveMotionAngularSpeed::Finite| settle..endpoint),
             },
             entry,
-            home: bank.gorilla_home.joint_positions,
+            standing: standing.joint_positions,
+            reset_targets,
+            home: bank.quadrupedal_home.joint_positions,
             offset,
         })
     }
@@ -295,6 +309,24 @@ impl Material {
                     "transition actor HOME or offset differs from its reference",
                 ));
             }
+            axis.standing = Some(
+                *self
+                    .standing
+                    .get(joint)
+                    .filter(|value| value.is_finite())
+                    .ok_or_else(|| {
+                        invalid("transition standing joint missing from its reference")
+                    })?,
+            );
+            axis.reset_target = Some(
+                *self
+                    .reset_targets
+                    .get(joint)
+                    .filter(|value| value.is_finite())
+                    .ok_or_else(|| {
+                        invalid("transition startup target missing from its reference")
+                    })?,
+            );
             axis.entry = Some(
                 *self
                     .entry
@@ -303,9 +335,15 @@ impl Material {
                     .ok_or_else(|| invalid("transition entry joint missing from its reference"))?,
             );
         }
-        if [&self.entry, &self.home, &self.offset]
-            .iter()
-            .any(|map| map.len() != ACTIONS)
+        if [
+            &self.entry,
+            &self.standing,
+            &self.reset_targets,
+            &self.home,
+            &self.offset,
+        ]
+        .iter()
+        .any(|map| map.len() != ACTIONS)
         {
             return Err(invalid(
                 "transition reference joint count differs from the model",
@@ -324,8 +362,8 @@ impl Motion {
         }
         let offset = u32::try_from(elapsed / period).ok()?;
         let remaining = self.schedule.slots.get().checked_sub(offset)?;
-        // Descent's phase-one actor sustains the endpoint after the finite blend.
-        // Rise retains the bound standing target after its original schedule.
+        // The forward policy sustains the endpoint after the planned blend.
+        // The reverse policy retains the bound standing target after the plan.
         Some(if self.reverse {
             remaining.max(1)
         } else {
@@ -405,6 +443,8 @@ mod tests {
                 slots: NonZeroU32::new(245).unwrap(),
             },
             tail: Duration::from_secs(3),
+            endpoint: Duration::from_millis(1900),
+            onset_deadline: Duration::from_secs(3),
             reverse: false,
             settle_s: 0.3,
             duration_s: 1.6,

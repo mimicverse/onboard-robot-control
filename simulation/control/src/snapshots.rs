@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use arc_swap::ArcSwap;
+use onboard_robot_control_runtime::SimulationObservations;
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     io::Errno,
@@ -60,6 +61,7 @@ struct Feed {
     latest: ArcSwap<Frame>,
     robot: RobotReader,
     stopping: AtomicBool,
+    observations: SimulationObservations,
 }
 
 pub struct SnapshotSource {
@@ -86,6 +88,7 @@ impl SnapshotSource {
             latest: ArcSwap::from_pointee(initial),
             robot,
             stopping: AtomicBool::new(false),
+            observations: Arc::default(),
         });
         let source = Arc::clone(&feed);
         let worker = observer::spawn("robot-pose", cpus, move || source.serve(listener))?;
@@ -98,12 +101,18 @@ impl SnapshotSource {
     pub fn publish(&self, state: Frame) {
         self.feed.latest.store(Arc::new(state));
     }
+
+    pub fn observations(&self) -> SimulationObservations {
+        Arc::clone(&self.feed.observations)
+    }
 }
 
 impl Drop for SnapshotSource {
     fn drop(&mut self) {
         self.feed.stopping.store(true, Ordering::Release);
-        if let Some(worker) = self.worker.take() {
+        if let Some(worker) = self.worker.take()
+            && worker.thread().id() != std::thread::current().id()
+        {
             let _ = worker.join();
         }
     }
@@ -136,12 +145,23 @@ impl Feed {
     }
 
     fn serve_peer(&self, peer: OwnedFd) -> io::Result<()> {
+        if socket_peercred(&peer)?.uid.as_raw() != self.robot.uid {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         set_socket_timeout(&peer, Timeout::Recv, Some(PEER_TIMEOUT))?;
         set_socket_timeout(&peer, Timeout::Send, Some(PEER_TIMEOUT))?;
         let mut request = [0; 2];
         while !self.stopping.load(Ordering::Acquire) {
             match recv(&peer, request.as_mut_slice(), RecvFlags::empty()) {
                 Ok((_, 1)) if request[0] == 2 => return self.robot_pose(&peer),
+                Ok((_, 1)) if request[0] == 3 => {
+                    let report = {
+                        let status = self.observations.read().unwrap();
+                        let read = status.as_ref().ok_or(io::ErrorKind::WouldBlock)?;
+                        (read.status)()?
+                    };
+                    return Self::send_json(&peer, &report);
+                }
                 Ok(_) | Err(Errno::AGAIN) => break,
                 Err(Errno::INTR) => {}
                 Err(error) => return Err(error.into()),
@@ -152,9 +172,6 @@ impl Feed {
 
     fn robot_pose(&self, peer: &OwnedFd) -> io::Result<()> {
         let reader = &self.robot;
-        if socket_peercred(peer)?.uid.as_raw() != reader.uid {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
         let state = self.latest.load_full();
         let pose = RobotPose {
             binding: &reader.binding,
@@ -170,7 +187,11 @@ impl Feed {
                 .zip(state.joint_positions_rad.iter().copied())
                 .collect(),
         };
-        let frame = serde_json::to_vec(&pose)?;
+        Self::send_json(peer, &pose)
+    }
+
+    fn send_json(peer: &OwnedFd, reply: &impl Serialize) -> io::Result<()> {
+        let frame = serde_json::to_vec(reply)?;
         if send(peer, &frame, SendFlags::NOSIGNAL)? != frame.len() {
             return Err(io::ErrorKind::WriteZero.into());
         }

@@ -3,17 +3,20 @@
 
 //! Locomotion policies for the versioned M3 actor observation and action contract.
 
+mod completion;
 mod engine;
 mod onnx;
 mod transition;
 
+pub use crate::completion::SettlingLimits;
 use crate::engine::Engine;
 pub use crate::transition::{
     ActiveMotionAngularSpeed, TransitionDirection, TransitionLimits, TransitionSource,
 };
 use onboard_robot_control_sdk::{
-    BodyObservation, ControlPolicy, FragmentOutput, JointFeedback, PolicyObservation,
-    PolicyReference, PolicySnapshot, PolicyState, PrefixRequirement, TransitionSchedule,
+    ActuationPhase, BodyObservation, ControlPolicy, FragmentOutput, JointFeedback, MotionStage,
+    PolicyObservation, PolicyReference, PolicySnapshot, PolicyState, PrefixRequirement,
+    TransitionProgress, TransitionSchedule,
 };
 use ort::session::ModelMetadata;
 use serde::{Deserialize, Serialize};
@@ -36,6 +39,7 @@ const POSITION: usize = 6;
 const VELOCITY: usize = POSITION + ACTIONS;
 const HISTORY: usize = VELOCITY + ACTIONS;
 const COMMAND: usize = HISTORY + ACTIONS;
+const HOME_RAMP_WORDS: usize = ACTIONS;
 const CONTRACT: &str = "m3-walk-78x23-v1";
 const TERMS: &str = "base_ang_vel,projected_gravity,joint_pos,joint_vel,actions,command";
 const UNITS: [&str; 6] = ["rad/s", "unit", "rad", "rad/s", "unit", "m/s,m/s,rad/s"];
@@ -124,6 +128,8 @@ struct Axis {
     scale: f32,
     bounds: Option<[f64; 2]>,
     entry: Option<f64>,
+    standing: Option<f64>,
+    reset_target: Option<f64>,
 }
 
 impl Axis {
@@ -283,7 +289,11 @@ fn prepare(
             motion: transition.map(|material| Arc::new(material.motion)),
             walk_entry: None,
             terminal: None,
-            engine: Mutex::new(engine),
+            completion: None,
+            delay_actor_body_one_tick: false,
+            home_ramp: None,
+            min_home_gravity_alignment: None,
+            engine: Arc::new(Mutex::new(engine)),
         },
         manifest,
     ))
@@ -428,6 +438,8 @@ impl Manifest {
                 scale: scale[action],
                 bounds: bounds.get(joint.model_joint).copied(),
                 entry: None,
+                standing: None,
+                reset_target: None,
             });
         }
         Ok(bound.try_into().unwrap_or_else(|_| unreachable!()))
@@ -504,7 +516,22 @@ pub struct LocomotionPolicy {
     motion: Option<Arc<transition::Motion>>,
     walk_entry: Option<WalkEntry>,
     terminal: Option<TerminalGoal>,
-    engine: Mutex<Engine>,
+    completion: Option<Arc<completion::Completion>>,
+    delay_actor_body_one_tick: bool,
+    home_ramp: Option<HomeRamp>,
+    min_home_gravity_alignment: Option<f64>,
+    engine: Arc<Mutex<Engine>>,
+}
+
+#[derive(Clone, Copy)]
+struct HomeRamp {
+    ticks: u64,
+    bypass_error_rad: f64,
+}
+
+struct HomeRampState {
+    settings: HomeRamp,
+    from: Option<(u64, [f64; ACTIONS])>,
 }
 
 struct TerminalGoal {
@@ -537,6 +564,49 @@ impl TerminalGoal {
 }
 
 impl LocomotionPolicy {
+    /// Delay the actor's body input without delaying protection observations.
+    pub fn with_actor_body_delay(mut self, enabled: bool) -> Self {
+        self.delay_actor_body_one_tick = enabled;
+        self
+    }
+
+    pub fn bind_velocity_orientation(&mut self, minimum_alignment: f64) -> io::Result<()> {
+        if self.walk_entry.is_none() || !(-1.0..1.0).contains(&minimum_alignment) {
+            return Err(invalid("Invalid velocity policy gravity alignment"));
+        }
+        self.min_home_gravity_alignment = Some(minimum_alignment);
+        Ok(())
+    }
+
+    /// Bind a smooth startup move to the actor HOME on the control grid.
+    pub fn bind_home_ramp(
+        &mut self,
+        period: Duration,
+        duration: Duration,
+        bypass_error_rad: f64,
+    ) -> io::Result<()> {
+        if self.motion.is_some()
+            || period.is_zero()
+            || duration.is_zero()
+            || !duration.as_nanos().is_multiple_of(period.as_nanos())
+            || !bypass_error_rad.is_finite()
+            || bypass_error_rad < 0.0
+        {
+            return Err(invalid("invalid velocity policy HOME ramp"));
+        }
+        let ticks = u64::try_from(duration.as_nanos() / period.as_nanos())
+            .map_err(|_| invalid("HOME ramp exceeds the control grid"))?;
+        self.home_ramp = Some(HomeRamp {
+            ticks,
+            bypass_error_rad,
+        });
+        Ok(())
+    }
+
+    pub fn snapshot_words(&self) -> usize {
+        snapshot_words(self.home_ramp.is_some(), self.completion.as_deref())
+    }
+
     /// Bind a loaded policy to the assembly's effective goal ranges.
     /// Call before creating policy state. Model-specific ranges can narrow the
     /// projection. Core and the hardware backend still qualify each target.
@@ -560,30 +630,10 @@ impl LocomotionPolicy {
         duration: Duration,
         compensation: f64,
     ) -> io::Result<()> {
-        if period.is_zero()
-            || duration.is_zero()
-            || !duration.as_nanos().is_multiple_of(period.as_nanos())
-            || !compensation.is_finite()
-            || compensation < 0.0
-        {
-            return Err(invalid("invalid terminal plan timing or compensation"));
+        if self.completion.is_some() || !compensation.is_finite() || compensation < 0.0 {
+            return Err(invalid("invalid terminal compensation or conflicting hold"));
         }
-        let slots = u32::try_from(duration.as_nanos() / period.as_nanos())
-            .ok()
-            .filter(|slots| *slots <= capacity.get())
-            .ok_or_else(|| invalid("terminal segment exceeds the configured grid"))?;
-        if let Some(motion) = &self.motion
-            && (motion.schedule
-                != (TransitionSchedule {
-                    period,
-                    slots: capacity,
-                })
-                || duration > motion.tail)
-        {
-            return Err(invalid(
-                "terminal segment exceeds the transition tail or differs from its grid",
-            ));
-        }
+        let slots = self.terminal_slots(period, capacity, duration)?.get();
         let mut axes = [(0.0, [0.0; 2]); ACTIONS];
         for ((destination, source), target) in axes
             .iter_mut()
@@ -610,12 +660,117 @@ impl LocomotionPolicy {
         Ok(())
     }
 
+    /// Complete the transition once the endpoint has settled.
+    pub fn bind_endpoint_hold(&mut self, limits: SettlingLimits) -> io::Result<()> {
+        let motion = self
+            .motion
+            .as_ref()
+            .filter(|motion| !motion.reverse)
+            .ok_or_else(missing)?;
+        if self.terminal.is_some() {
+            return Err(invalid(
+                "Endpoint hold requires a Bipedal to Quadrupedal Transition",
+            ));
+        }
+        let limits = limits.qualify(motion.schedule.period, motion.tail)?;
+        self.completion = Some(Arc::new(completion::Completion::EndpointHold(limits)));
+        Ok(())
+    }
+
+    /// Bind the receiving policy to the original transition activation.
+    pub fn bind_receiver_handoff(
+        &mut self,
+        receiver: &Self,
+        duration: Duration,
+        settling: SettlingLimits,
+        standing_joint_error_rad: f64,
+    ) -> io::Result<()> {
+        let motion = self
+            .motion
+            .as_ref()
+            .filter(|motion| motion.reverse)
+            .ok_or_else(missing)?;
+        let settling = settling.qualify(motion.schedule.period, motion.tail)?;
+        if self.terminal.is_some()
+            || receiver.home_ramp.is_some()
+            || duration.is_zero()
+            || !standing_joint_error_rad.is_finite()
+            || standing_joint_error_rad <= 0.0
+            || duration.checked_add(settling.readiness_timeout).is_none()
+        {
+            return Err(invalid(
+                "Receiver handoff requires a Quadrupedal to Bipedal Transition and a distinct walking policy",
+            ));
+        }
+        for (source, incoming) in self.axes.iter().zip(receiver.axes.iter()) {
+            let [lower, upper] = source.bounds.ok_or_else(missing)?;
+            let [incoming_lower, incoming_upper] = incoming.bounds.ok_or_else(missing)?;
+            if source.fleet != incoming.fleet
+                || lower.max(incoming_lower) > upper.min(incoming_upper)
+            {
+                return Err(invalid(
+                    "The transition and its receiver must share the qualified joint layout",
+                ));
+            }
+        }
+        let entry = receiver.walk_entry.ok_or_else(missing)?;
+        self.completion = Some(Arc::new(completion::Completion::ReceiverHandoff(
+            completion::ReceivingPolicy {
+                axes: Arc::clone(&receiver.axes),
+                engine: Arc::clone(&receiver.engine),
+                entry,
+                min_gravity_alignment: receiver.min_home_gravity_alignment.ok_or_else(missing)?,
+                settling,
+                standing_joint_error_rad,
+                blend: duration,
+            },
+        )));
+        Ok(())
+    }
+
+    fn terminal_slots(
+        &self,
+        period: Duration,
+        capacity: NonZeroU32,
+        duration: Duration,
+    ) -> io::Result<NonZeroU32> {
+        if period.is_zero() || !duration.as_nanos().is_multiple_of(period.as_nanos()) {
+            return Err(invalid("invalid terminal plan timing"));
+        }
+        let slots = u32::try_from(duration.as_nanos() / period.as_nanos())
+            .ok()
+            .and_then(NonZeroU32::new)
+            .filter(|slots| *slots <= capacity)
+            .ok_or_else(|| invalid("terminal segment exceeds the configured grid"))?;
+        if let Some(motion) = &self.motion
+            && (motion.schedule
+                != (TransitionSchedule {
+                    period,
+                    slots: capacity,
+                })
+                || duration > motion.tail)
+        {
+            return Err(invalid(
+                "terminal segment exceeds the transition tail or differs from its grid",
+            ));
+        }
+        Ok(slots)
+    }
+
     /// Reset the velocity observation history for a new activation.
     pub fn new_state(&self) -> Box<dyn PolicyState> {
         Box::new(History {
             axes: Arc::clone(&self.axes),
             motion: self.motion.clone(),
             previous: None,
+            delay_actor_body_one_tick: self.delay_actor_body_one_tick,
+            completion: self.completion.clone(),
+            completion_state: completion::CompletionState::default(),
+            orientation: self.walk_entry.zip(self.min_home_gravity_alignment),
+            home_ramp: self.home_ramp.map(|settings| HomeRampState {
+                settings,
+                from: None,
+            }),
         })
     }
 }
@@ -627,7 +782,7 @@ impl ControlPolicy for LocomotionPolicy {
         snapshot_words: usize,
         action_words: usize,
     ) -> io::Result<()> {
-        if snapshot_words != OBSERVATIONS
+        if snapshot_words != self.snapshot_words()
             || action_words != ACTIONS
             || joints.len() != ACTIONS
             || joints
@@ -651,9 +806,23 @@ impl ControlPolicy for LocomotionPolicy {
     }
 
     fn support_tail_slots(&self) -> Option<std::num::NonZeroU32> {
+        if self.completion.is_some() {
+            let motion = self.motion.as_ref()?;
+            return NonZeroU32::new(
+                u32::try_from(motion.tail.as_nanos() / motion.schedule.period.as_nanos()).ok()?,
+            );
+        }
         self.terminal
             .as_ref()
-            .and_then(|goal| goal.slots.try_into().ok())
+            .and_then(|goal| NonZeroU32::new(goal.slots))
+    }
+
+    fn feedback_transition(&self) -> bool {
+        self.completion.is_some()
+    }
+
+    fn requires_manual_grid(&self) -> bool {
+        self.home_ramp.is_some() || self.feedback_transition()
     }
 
     fn qualify_entry(&self, feedback: &dyn JointFeedback, body: BodyObservation) -> io::Result<()> {
@@ -699,7 +868,12 @@ impl ControlPolicy for LocomotionPolicy {
         {
             return Err(missing());
         }
-        let state: &[f64; OBSERVATIONS] = snapshot.state.try_into().map_err(|_| missing())?;
+        if snapshot.state.len() != self.snapshot_words() {
+            return Err(missing());
+        }
+        let (state, extra) = snapshot.state.split_at(OBSERVATIONS);
+        let (ramp, completion) = extra.split_at(self.home_ramp.map_or(0, |_| HOME_RAMP_WORDS));
+        let state: &[f64; OBSERVATIONS] = state.try_into().map_err(|_| missing())?;
         let input = state.map(|value| value as f32);
         if !input.iter().all(|value| value.is_finite()) {
             return Err(missing());
@@ -707,15 +881,81 @@ impl ControlPolicy for LocomotionPolicy {
         if Instant::now() >= snapshot.observation.cutoff {
             return Err(io::ErrorKind::TimedOut.into());
         }
+        let step = output.step(0).ok_or_else(missing)?;
+        let raw: &mut [f64; ACTIONS] = step.raw_action.try_into().map_err(|_| missing())?;
+        let positions: &mut [f64; ACTIONS] =
+            step.positions_rad.try_into().map_err(|_| missing())?;
+        step.control.prefix = Some(
+            snapshot
+                .observation
+                .adopted
+                .last()
+                .map_or(PrefixRequirement::Any, |prior| {
+                    PrefixRequirement::PreviousAdoption(prior.transaction)
+                }),
+        );
+        if self.completion.is_some() {
+            step.control.transition = match snapshot.stage {
+                MotionStage::HoldingEndpoint | MotionStage::ReceiverSupport => {
+                    TransitionProgress::Complete
+                }
+                _ => TransitionProgress::InProgress,
+            };
+        }
+        let receiver = match snapshot.stage {
+            MotionStage::ReceiverBlend { .. } | MotionStage::ReceiverSupport => {
+                let Some(completion::Completion::ReceiverHandoff(receiver)) =
+                    self.completion.as_deref()
+                else {
+                    return Err(missing());
+                };
+                let incoming: &[f64; OBSERVATIONS] =
+                    completion.try_into().map_err(|_| missing())?;
+                let incoming = incoming.map(|value| value as f32);
+                if !incoming.iter().all(|value| value.is_finite()) {
+                    return Err(missing());
+                }
+                step.control.actuation = ActuationPhase::Receiver;
+                let mut engine = receiver
+                    .engine
+                    .try_lock()
+                    .map_err(|_| io::ErrorKind::WouldBlock)?;
+                let action = engine.run(&incoming)?;
+                if snapshot.stage == MotionStage::ReceiverSupport {
+                    *raw = action.map(f64::from);
+                    for ((position, source), incoming) in positions
+                        .iter_mut()
+                        .zip(self.axes.iter())
+                        .zip(receiver.axes.iter())
+                    {
+                        *position = shared_target(source, incoming, &action)?;
+                    }
+                    return Ok(());
+                }
+                Some((receiver, action))
+            }
+            _ => None,
+        };
+        if let MotionStage::HomeRamp { weight } = snapshot.stage {
+            step.control.preparing_walk = true;
+            raw.fill(0.0);
+            for ((position, axis), &initial) in positions.iter_mut().zip(self.axes.iter()).zip(ramp)
+            {
+                let target = initial + weight * (f64::from(axis.home) - initial);
+                if !target.is_finite() {
+                    return Err(missing());
+                }
+                *position = axis
+                    .bounds
+                    .map_or(target, |[low, high]| target.clamp(low, high));
+            }
+            return Ok(());
+        }
         let mut engine = self
             .engine
             .try_lock()
             .map_err(|_| io::ErrorKind::WouldBlock)?;
         let action = engine.run(&input)?;
-        let step = output.step(0).ok_or_else(missing)?;
-        let raw: &mut [f64; ACTIONS] = step.raw_action.try_into().map_err(|_| missing())?;
-        let positions: &mut [f64; ACTIONS] =
-            step.positions_rad.try_into().map_err(|_| missing())?;
         let terminal = self.terminal.as_ref().and_then(|goal| {
             goal.blend(snapshot.observation.reference, self.motion.as_deref())
                 .map(|blend| (goal, blend))
@@ -744,19 +984,19 @@ impl ControlPolicy for LocomotionPolicy {
                 }
                 *position = adjusted.clamp(low, high);
             }
+            if let Some((receiver, action)) = &receiver
+                && let MotionStage::ReceiverBlend { weight } = snapshot.stage
+            {
+                let incoming = &receiver.axes[index];
+                let [low, high] = incoming.bounds.ok_or_else(missing)?;
+                let start = (*position).clamp(low, high);
+                let goal = shared_target(axis, incoming, action)?;
+                *position = start + weight * (goal - start);
+            }
             if self.motion.is_some() {
                 raw[axis.action] = (*position - f64::from(axis.offset)) / f64::from(axis.scale);
             }
         }
-        *step.prefix = Some(
-            snapshot
-                .observation
-                .adopted
-                .last()
-                .map_or(PrefixRequirement::Any, |prior| {
-                    PrefixRequirement::PreviousAdoption(prior.transaction)
-                }),
-        );
         Ok(())
     }
 }
@@ -764,7 +1004,27 @@ impl ControlPolicy for LocomotionPolicy {
 struct History {
     axes: Arc<[Axis; ACTIONS]>,
     motion: Option<Arc<transition::Motion>>,
-    previous: Option<(u64, [f64; ACTIONS])>,
+    previous: Option<(u64, [f64; ACTIONS], [f64; POSITION])>,
+    delay_actor_body_one_tick: bool,
+    home_ramp: Option<HomeRampState>,
+    completion: Option<Arc<completion::Completion>>,
+    completion_state: completion::CompletionState,
+    orientation: Option<(WalkEntry, f64)>,
+}
+
+fn snapshot_words(home_ramp: bool, completion: Option<&completion::Completion>) -> usize {
+    let ramp_words = if home_ramp { HOME_RAMP_WORDS } else { 0 };
+    OBSERVATIONS + ramp_words + completion.map_or(0, completion::Completion::words)
+}
+
+fn shared_target(source: &Axis, incoming: &Axis, action: &[f32; ACTIONS]) -> io::Result<f64> {
+    let [low, high] = source.bounds.ok_or_else(missing)?;
+    let [incoming_low, incoming_high] = incoming.bounds.ok_or_else(missing)?;
+    let target = f64::from(action[incoming.action] * incoming.scale + incoming.offset);
+    if !target.is_finite() {
+        return Err(missing());
+    }
+    Ok(target.clamp(low.max(incoming_low), high.min(incoming_high)))
 }
 
 impl PolicyState for History {
@@ -772,8 +1032,17 @@ impl PolicyState for History {
         &mut self,
         observation: PolicyObservation<'_>,
         snapshot: &mut [f64],
-    ) -> io::Result<()> {
-        let snapshot: &mut [f64; OBSERVATIONS] = snapshot.try_into().map_err(|_| missing())?;
+    ) -> io::Result<MotionStage> {
+        if snapshot.len() != snapshot_words(self.home_ramp.is_some(), self.completion.as_deref()) {
+            return Err(missing());
+        }
+        let (snapshot, extra) = snapshot.split_at_mut(OBSERVATIONS);
+        let (ramp_snapshot, completion_snapshot) =
+            extra.split_at_mut(if self.home_ramp.is_some() {
+                HOME_RAMP_WORDS
+            } else {
+                0
+            });
         let body = observation.body.ok_or_else(missing)?;
         let first = observation.sequence == 0;
         let command = match (&self.motion, observation.reference) {
@@ -789,7 +1058,9 @@ impl PolicyState for History {
                 let command = motion.command(elapsed);
                 if first {
                     qualify_transition_entry(motion, &self.axes, observation.feedback, body)?;
-                } else if !motion.qualifies(body, command[1], elapsed) {
+                } else if !self.completion_state.receiver_active()
+                    && !motion.qualifies(body, command[1], elapsed)
+                {
                     return Err(invalid(
                         "transition body feedback is outside the qualified window",
                     ));
@@ -801,27 +1072,46 @@ impl PolicyState for History {
         if observation.feedback.joint_count() != ACTIONS {
             return Err(missing());
         }
-        snapshot[..3].copy_from_slice(&body.angular_velocity_rad_per_s);
-        snapshot[3..POSITION].copy_from_slice(&body.projected_gravity);
+        let mut actor_body = [0.0; POSITION];
+        actor_body[..3].copy_from_slice(&body.angular_velocity_rad_per_s);
+        actor_body[3..].copy_from_slice(&body.projected_gravity);
         let mut velocities = [0.0; ACTIONS];
         let mut entry_action = [0.0; ACTIONS];
+        let mut initial = [0.0; ACTIONS];
         for (index, axis) in self.axes.iter().enumerate() {
             let sample = observation.feedback.sample(index).ok_or_else(missing)?;
             snapshot[POSITION + axis.position] = sample.position_rad - f64::from(axis.home);
             velocities[axis.velocity] = sample.velocity_rad_per_s.ok_or_else(missing)?;
+            if first && self.home_ramp.is_some() {
+                initial[index] = sample.position_rad;
+            }
             if first && self.motion.is_some() {
+                let entry_target = if self.completion.is_some() {
+                    axis.reset_target.ok_or_else(missing)?
+                } else {
+                    sample.position_rad
+                };
                 entry_action[axis.action] =
-                    (sample.position_rad - f64::from(axis.offset)) / f64::from(axis.scale);
+                    (entry_target - f64::from(axis.offset)) / f64::from(axis.scale);
             }
         }
-        let previous = self.previous.replace((observation.sequence, velocities));
-        let velocity = match previous {
-            None if observation.sequence == 0 => velocities,
-            Some((prior, velocity)) if prior.checked_add(1) == Some(observation.sequence) => {
-                velocity
+        let previous = self
+            .previous
+            .replace((observation.sequence, velocities, actor_body));
+        let (velocity, previous_body) = match previous {
+            None if first => (velocities, actor_body),
+            Some((prior, velocity, previous_body))
+                if prior.checked_add(1) == Some(observation.sequence) =>
+            {
+                (velocity, previous_body)
             }
             _ => return Err(missing()),
         };
+        snapshot[..POSITION].copy_from_slice(if self.delay_actor_body_one_tick {
+            &previous_body
+        } else {
+            &actor_body
+        });
         snapshot[VELOCITY..HISTORY].copy_from_slice(&velocity);
         let action = match observation.previous_action {
             Some(action) => action.try_into().map_err(|_| missing())?,
@@ -830,7 +1120,62 @@ impl PolicyState for History {
         };
         snapshot[HISTORY..COMMAND].copy_from_slice(action);
         snapshot[COMMAND..].copy_from_slice(&command);
-        Ok(())
+        if let (Some(completion), Some(motion), PolicyReference::Transition { elapsed }) =
+            (&self.completion, &self.motion, observation.reference)
+        {
+            return self.completion_state.advance(
+                completion,
+                motion,
+                completion::TransitionFrame {
+                    elapsed,
+                    observation,
+                    axes: &self.axes,
+                    velocities: &velocities,
+                },
+                completion_snapshot,
+            );
+        }
+        let mut stage = MotionStage::Actor;
+        if let Some(ramp) = &mut self.home_ramp {
+            if first {
+                let already_near = self
+                    .axes
+                    .iter()
+                    .zip(initial.iter())
+                    .all(|(axis, position)| {
+                        (f64::from(axis.home) - position).abs() <= ramp.settings.bypass_error_rad
+                    });
+                ramp.from = Some((if already_near { 0 } else { ramp.settings.ticks }, initial));
+            }
+            let (ticks, start) = ramp.from.as_ref().ok_or_else(missing)?;
+            let sequence = observation.sequence;
+            if *ticks != 0 && sequence <= *ticks {
+                let progress = sequence as f64 / *ticks as f64;
+                stage = MotionStage::HomeRamp {
+                    weight: progress * progress * (3.0 - 2.0 * progress),
+                };
+                ramp_snapshot.copy_from_slice(start);
+            }
+        }
+        if let Some((entry, minimum_alignment)) = self.orientation {
+            let alignment = body
+                .projected_gravity
+                .into_iter()
+                .zip(entry.projected_gravity)
+                .map(|(actual, target)| actual * target)
+                .sum::<f64>();
+            let minimum = if matches!(stage, MotionStage::HomeRamp { .. }) {
+                entry.gravity_error_rad.cos()
+            } else {
+                minimum_alignment
+            };
+            if !alignment.is_finite() || alignment < minimum {
+                return Err(invalid(
+                    "Velocity policy orientation guard stopped the action",
+                ));
+            }
+        }
+        Ok(stage)
     }
 }
 
@@ -930,6 +1275,8 @@ mod tests {
             scale: 1.0,
             bounds,
             entry: None,
+            standing: None,
+            reset_target: None,
         }
     }
 

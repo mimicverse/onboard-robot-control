@@ -216,7 +216,7 @@ impl ControlPolicy for JointReference {
             step.positions_rad[index] = reference.iter().find(|p| &p.joint == joint).unwrap().rad;
         }
         if step.positions_rad.iter().any(|position| *position != 0.0) {
-            *step.prefix = Some(PrefixRequirement::ObservedState);
+            step.control.prefix = Some(PrefixRequirement::ObservedState);
         }
         Ok(())
     }

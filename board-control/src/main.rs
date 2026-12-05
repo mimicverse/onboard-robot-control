@@ -87,6 +87,18 @@ fn query_mode(args: &[OsString]) -> io::Result<()> {
     .map_err(io::Error::other)
 }
 
+fn qualify_board_policy(policy: &PolicyProfile) -> io::Result<()> {
+    if let PolicyProfile::Locomotion(policy) = policy
+        && policy.receiver_handoff_mode().is_some()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Receiver handoff requires simulation mode actuation",
+        ));
+    }
+    Ok(())
+}
+
 fn policy_probe(config: &Path, target: &str, check: bool) -> io::Result<()> {
     let FleetPolicySelection {
         binding,
@@ -104,6 +116,10 @@ fn policy_probe(config: &Path, target: &str, check: bool) -> io::Result<()> {
         PolicyProfile,
         locomotion::Setup<attitude::Source>,
     >(&fs::read(config)?, target)?;
+    qualify_board_policy(&policy)?;
+    for peer in &peers {
+        qualify_board_policy(&peer.policy)?;
+    }
     let PolicyProfile::Locomotion(policy) = policy else {
         return Err(io::Error::other(
             "the selected mode has no locomotion policy",
@@ -162,9 +178,12 @@ fn main() -> io::Result<()> {
         return policy_probe(Path::new(config), mode, action == "check-policy");
     }
     let fleet_layout = RefCell::new(Vec::new());
-    onboard_robot_control_runtime::run(
+    onboard_robot_control_runtime::RuntimeHost::command_line().run_fleet_with_mode_configuration(
         Hd1910Profile::validate_endpoints,
-        |profile: Hd1910Profile, _| {
+        |profile: Hd1910Profile, _, policies| {
+            for policy in policies {
+                qualify_board_policy(policy.policy)?;
+            }
             let (fleet, joints) = profile.prepare()?;
             fleet_layout.replace(joints.clone());
             Ok((fleet, joints))
@@ -208,5 +227,6 @@ fn main() -> io::Result<()> {
                 }
             })
         },
+        (None, None),
     )
 }

@@ -374,8 +374,9 @@ pub enum ManualLocomotionPhase {
     Supporting,
 }
 
-/// Actual device adoption of a manual motion command. Velocity is the actor
-/// input used on the adopted cycle. Measured motion is reported by observers.
+/// Actual device adoption of a manual motion command. Walk velocity is the actor
+/// input used on the adopted cycle, or zero while a walk prepares its home pose.
+/// Measured motion is reported by observers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ManualMotionAdoption {
     pub number: u64,

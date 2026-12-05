@@ -63,9 +63,7 @@ fn authority() -> Mutex<GateState> {
             teaching_window: None,
             stop_check: Arc::default(),
         }),
-        admitting: true,
-        operations: 0,
-        last_handback: None,
+        ..GateState::new(false)
     })
 }
 
