@@ -38,6 +38,10 @@ and a UTF-8 JSON request or outcome. The length includes the version byte and
 is limited to 1 MiB. This encoding shares the SDK types with the original
 operation record and requires no protocol compiler.
 
+## Contributing
+
+[Contribution guide](https://github.com/mimicverse/onboard/blob/main/CONTRIBUTING.md)
+
 ## Operator verification CLI
 
 The independent `onboard-robot-control-operator` CLI exercises the public SDK in
