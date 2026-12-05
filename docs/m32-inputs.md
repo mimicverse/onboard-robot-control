@@ -3,28 +3,24 @@ SPDX-FileCopyrightText: 2026 mimicverse.ai
 SPDX-License-Identifier: GPL-3.0-only
 -->
 
-# M3.2 mode inputs
+# M3.2 locomotion model inputs
 
-The Linux simulation package installs the four selected ONNX models and their
-manifests under `payload/models/<skill-id>/`. The shared posture reference is
-`payload/models/transitions/reference.json`. The
-[Onboard model archive](https://github.com/mimicverse/onboard/releases/download/m3-linux-v0.1.0/m3-onnx.tar.gz)
-contains `m3-onnx/corresponding-source/m3.2-linux-policy-corresponding-source-cbc5c7f-60e10476.tar.gz`.
-That source archive carries the original inputs, projection scripts and
-`PROJECTIONS-SHA256SUMS`. Its `source-manifest.json` identifies each deployment
-manifest.
+## Walking policies
 
-| Skill ID | Display name | Control policy contract |
-| --- | --- | --- |
-| `bipedal_walk` | Bipedal Walk | Body velocity |
-| `quadrupedal_walk` | Quadrupedal Walk | Body velocity |
-| `bipedal_to_quadrupedal` | Bipedal to Quadrupedal Transition | Forward posture reference, checkpoint 449 |
-| `quadrupedal_to_bipedal` | Quadrupedal to Bipedal Transition | Reverse posture reference, checkpoint 400 |
+Both policies take a commanded body velocity.
 
-Use the digests for the installed projection when qualifying a mode. Onboard
-binds the model, manifest, calibrated joint mapping and limits in the profile.
-See [model and manifest qualification](walk-model.md).
+- **Walk on two legs** uses `bipedal_walk`.
+- **Walk on all fours** uses `quadrupedal_walk`.
 
-Each approved Onboard mode records the actual selected input digests and the
-device or simulation qualification. Gimbal following and teaching playback
-use their own assembled inputs.
+## Posture transitions
+
+The two policies follow one shared posture reference in opposite directions.
+
+- **Lower onto all fours** uses `bipedal_to_quadrupedal` and follows the reference forward.
+- **Rise onto two legs** uses `quadrupedal_to_bipedal` and follows it in reverse.
+
+## Model files
+
+Each skill’s ONNX model and manifest live in `payload/models/<skill-id>/`. Both transitions use `payload/models/transitions/reference.json`. Check [Onboard releases](https://github.com/mimicverse/onboard/releases/latest) for the files available for your version.
+
+Pin the model and its manifest by SHA-256 in the target profile. The profile also fixes joint order, calibration and limits for that model. Gimbal following and teaching playback have their own inputs. See the [model contract](walk-model.md) for tensor order, units and validation.

@@ -5,45 +5,37 @@ SPDX-License-Identifier: GPL-3.0-only
 
 # Onboard Robot Control
 
-This source snapshot contains the Linux MuJoCo control provider, its Rust SDK,
-and the board service implementations. The Linux release targets simulation.
-[Onboard](https://github.com/mimicverse/onboard) provides the operator console,
-simulation launcher and installation package.
+Robot Control owns the right to command a device. A motion policy proposes joint targets. The control loop checks the active grant, limits and deadline, and the device backend reports which commands it accepted. Control keeps the original request and handback state across client connections. Simulation and physical backends share this contract.
 
-The SDK provides a Unix socket client and a Rust policy port. The managed host
-serves Fleet and G474 devices from independent, typed assembly profiles. Onboard
-supplies the installed profiles, including the run binding. Core owns the
-SQLite record and authenticates each connection with kernel peer credentials.
-A Skill Runtime session binds the execution, step, target revision, allowed
-modes, run binding and expiration. Clients supply the operation number,
-requested scope and boot-scoped deadline.
+For simulator downloads, see [Onboard releases](https://github.com/mimicverse/onboard/releases/latest). To build or integrate Robot Control, choose a guide below.
 
-After a binding change, the trusted Skill Runtime can reconnect with the
-original execution, step, target revision and run binding for original-number
-queries. The peer must still match the configured identity and source
-generation. That session accepts `Query` and `QueryAcquire` and reads the same original
-ledger, including sealed adoption and handoff. If an original slot lacks a
-sealed outcome, `SlotUnconfirmed` carries the original device transaction.
-A claim for the replacement binding has its own original-number namespace.
+- **Simulation** · [Build the MuJoCo provider](#linux-simulation-provider).
+- **Hardware** · [Integrate a board service](docs/managed-runtime.md).
+- **Policy development** · Check the [model inputs](docs/m32-inputs.md) and [policy contract](docs/walk-model.md).
+- **Verification** · Run the [component checks](#component-checks).
+
+<a id="how-a-control-request-works"></a>
+
+## Control authority and device state
+
+The SDK provides a Unix socket client and a Rust policy port. The managed host serves Fleet and G474 devices, each with its own typed assembly profile. Onboard supplies the profiles and run binding. Core keeps the SQLite ledger and authenticates each connection with kernel peer credentials.
+
+A Skill Runtime session binds the execution, step, target revision, permitted modes, run binding and expiry. The client supplies the operation number, requested scope and boot-scoped deadline.
+
+After a binding change, Skill Runtime can reconnect with the original execution, step, target revision and binding. Core checks the peer identity and source generation. Use `Query` or `QueryAcquire` to look up the original adoption or handback. An unsettled slot returns `SlotUnconfirmed` with its original device transaction. A new binding has its own operation namespace.
 
 | Caller | Interface and authority |
 | --- | --- |
 | A local controller | `Client::call` submits Acquire, Submit, Query and Release on one authenticated connection. Operation numbers are scoped by the configured source identity and operation kind. |
 | Assembly | The managed `run` and `run_gimbal` call `Core::open_with` and `Core::open_gimbal` respectively. Fleet startup checks configured joints against the actual fleet and narrows hardware limits. Assembly supplies permissions, the policy factory, and timing budgets. The reference Core takes its stop and fence capability from the packaged fleet. |
 | Core | The active grant fences ordinary writes. SQLite records original requests and outcomes. Before device submission it records the device generation and request number. The selected device driver owns the physical writer and its per-axis receipts. |
-| S0 policy | `ControlPolicy::evaluate` receives a qualified batch and returns candidate joint positions. Core checks scope, limits, generation and cutoff before submitting with the original transaction and deadline. |
+| Motion policy (S0) | `ControlPolicy::evaluate` receives a qualified batch and returns candidate joint positions. Core checks scope, limits, generation and cutoff before submitting with the original transaction and deadline. |
 
-The local wire format uses a big-endian 32-bit frame length, version byte 1
-and a UTF-8 JSON request or outcome. The length includes the version byte and
-is limited to 1 MiB. This encoding shares the SDK types with the original
-operation record and requires no protocol compiler.
+A wire frame starts with a big-endian 32-bit length, followed by version byte 1 and a UTF-8 JSON request or outcome. The length includes the version byte and is limited to 1 MiB. The wire format and the operation record share the SDK types. No protocol compiler is needed.
 
 ## Operator verification CLI
 
-The independent `onboard-robot-control-operator` CLI exercises the public SDK in
-verification and standalone invocations. Pass the absolute Core socket path and
-run it under a configured principal. Onboard Console and Recorder use the public
-SDK directly. Core applies the bound source namespace and grant rules.
+Use `onboard-robot-control-operator` to exercise the public SDK from the command line. Run it as a configured principal and pass the absolute Core socket path. The Web Console and Recorder call the SDK directly. Core enforces the bound source namespace and grant rules for each caller.
 
 ```sh
 onboard-robot-control-operator --version
@@ -51,20 +43,17 @@ onboard-robot-control-operator --socket "$control_socket" release-grant "$operat
 onboard-robot-control-operator --socket "$control_socket" query-release "$operation_number"
 ```
 
-Version 1 prints one SDK `Outcome` as JSON on stdout. A process error reports
-invalid input, transport failure or unreadable output through its exit status
-and stderr. After a lost reply, query the original operation number using the
-same authorized source. The device grant remains owned by its existing Core connection. The `operator`
-package depends on the public SDK. The host
-check builds the executable from the packaged Operator and SDK and exercises
-it against Core. An ARM64 build includes the executable and its digest
-alongside the library kits.
+The CLI prints one SDK v1 `Outcome` as JSON on stdout. For invalid input, a transport failure or unreadable output, it writes to stderr and exits with an error. If you lose a reply, query the original operation number as the same authorized source. The existing Core connection still owns the grant.
+
+The `operator` package depends on the public SDK. The host check builds it from the packaged Operator and SDK, then tests it against Core. The ARM64 kit includes the executable and its digest.
 
 For an Acquire whose reply was lost, send `QueryAcquire { number }` through
 `Client::call` or the Operator `session` stream using the original source.
 The provider returns the original outcome if it finds the operation. Otherwise
 it returns `AcquireAbsent { observed_at }` with the board's boot identity and
-monotonic timestamp sampled before the ledger lookup. Keep the original wire
+monotonic timestamp sampled before the ledger lookup.
+
+Keep the original wire
 request. If the observation is on a different boot or is at or beyond the
 original deadline on the same boot, an exact replay can record a durable
 refusal using that original number. While the original deadline can still be
@@ -93,11 +82,7 @@ Sequence gaps identify skipped observations within that connection's
 authorized stream. A closed connection leaves the tail unknown. Authorized
 original-number queries use the control endpoint.
 
-Each reader has its own bounded queue. The producer queues references to the
-measured batch and publishes shared receipt values after the ledger write.
-Serialization and socket writes run on the reader's thread. Feedback comes
-from existing control reads. Onboard supplies the installed sockets and
-collection permissions. Application owns recording and storage.
+Each reader has a bounded queue. The producer queues references to measured batches and publishes shared receipts after writing the ledger. The reader’s thread serializes and sends them. Feedback comes from existing control reads. Onboard supplies the sockets and collection permissions. The application records and stores the data.
 
 ## Managed Board Runtime
 
@@ -141,67 +126,20 @@ it with the control service stopped, using
 
 ## Linux simulation provider
 
-For a ready-to-run simulator, start with the
-[Onboard MuJoCo simulator release](https://github.com/mimicverse/onboard/releases/tag/m3-linux-v0.2.0).
-The steps below build the Control provider used by Onboard. Use a clean Git
-checkout on x86-64 Linux with the Robot Control GitHub
-repository configured as `origin`. Install the Rust toolchain pinned in
-`rust-toolchain.toml`, a C compiler, GNU binutils, and CPython 3.12 with pip
-and `libpython3.12.so.1.0`. Set `CPYTHON` to the absolute interpreter path,
-`CARGO_TARGET` to a new build directory and `OUTPUT` to an unused path.
+For a released build, use the source revision, actuator input and fixed-path build instructions on the [Onboard release](https://github.com/mimicverse/onboard/releases/latest). To build the provider from this checkout, use Linux x86-64, the pinned Rust toolchain, GNU binutils, a C compiler and CPython 3.12 with its shared library.
 
-Set `CONTROL_SDK` to the matching
-[SDK archive in Onboard](https://github.com/mimicverse/onboard/blob/39e61e0efb814f0ff6892fb0d8542b79bb639abd/build/inputs/onboard-robot-control-sdk-0.1.0.crate)
-(SHA-256 `134a381dcdc34453bda122c1f79b780609408996dcc96c23e6a9216237b94ac3`).
-For a standalone source rebuild, you can also create a matching SDK archive
-with `cargo package --locked -p onboard-robot-control-sdk` after preparing the
-inputs. Run that command with registry access and set `CONTROL_SDK` to the
-resulting `target/package/onboard-robot-control-sdk-0.1.0.crate`. Use the exact
-SDK archive selected by the release when rebuilding an existing release lock.
-
-Set `WHEELHOUSE` to a directory containing the three wheels in the
-[Python lock](simulation/mujoco/requirements-linux-x86_64-cp312.txt). Download
-MuJoCo Core and NumPy from PyPI using their locked hashes:
-
-```sh
-mkdir -p "$WHEELHOUSE"
-WHEEL_REQUIREMENTS=$(mktemp)
-sed '/^actuator-model==/d' simulation/mujoco/requirements-linux-x86_64-cp312.txt > "$WHEEL_REQUIREMENTS"
-"$CPYTHON" -m pip --isolated download --index-url https://pypi.org/simple \
-  --only-binary=:all: --require-hashes -r "$WHEEL_REQUIREMENTS" -d "$WHEELHOUSE"
-```
-
-To rebuild the locked Actuator Model 1.4.0 wheel, download the
-[Actuator Model source archive](https://github.com/mimicverse/onboard/releases/download/m3-linux-v0.2.0/actuator_model-1.4.0.tar.gz).
-Set `ACTUATOR_SDIST` to that archive and verify its SHA-256
-`b52366389f2a510b65af2b54cf62311b3710c6fd488c8d68e466832e44668058`.
-
-```sh
-ACTUATOR_BUILD_DIR=$(mktemp -d)
-"$CPYTHON" -m venv "$ACTUATOR_BUILD_DIR"
-"$ACTUATOR_BUILD_DIR/bin/python" -m pip --isolated install \
-  --index-url https://pypi.org/simple setuptools==84.2.1
-TZ=UTC SOURCE_DATE_EPOCH=1796366605 "$ACTUATOR_BUILD_DIR/bin/python" -m pip --isolated wheel \
-  --no-index --no-build-isolation --no-deps -w "$WHEELHOUSE" "$ACTUATOR_SDIST"
-```
-
-The supplier verifies all three wheel hashes. On a first build, run
-`ci/prepare.sh --all` to check and unpack the SDK inputs tracked in Git, then
-run `cargo fetch` with registry access. The supplier build itself uses the
-prepared Cargo cache and wheelhouse offline.
+Set `CPYTHON` to the interpreter, `WHEELHOUSE` to the directory containing the three wheels in the [Python dependency lock](simulation/mujoco/requirements-linux-x86_64-cp312.txt), `CARGO_TARGET` to a new build directory and `OUTPUT` to an unused output path. Run the following from a clean checkout with this repository as `origin`. The preparation and fetch steps need the locked inputs available before the offline build.
 
 ```sh
 ci/prepare.sh --all
+SDK_TARGET=$(mktemp -d)
+cargo package --locked --target-dir "$SDK_TARGET" -p onboard-robot-control-sdk
+CONTROL_SDK="$SDK_TARGET/package/onboard-robot-control-sdk-0.1.0.crate"
 cargo fetch --locked --target x86_64-unknown-linux-gnu --manifest-path simulation/control/Cargo.toml
 python3 ci/build_simulation.py --python "$CPYTHON" --control-sdk "$CONTROL_SDK" \
   --wheelhouse "$WHEELHOUSE" --target-dir "$CARGO_TARGET" --destination "$OUTPUT"
 (cd "$OUTPUT" && sha256sum --check SHA256SUMS)
 ```
-
-To reproduce the release ELF, use the release's
-[fixed-path build script](https://github.com/mimicverse/onboard/releases/download/m3-linux-v0.2.0/build-fixed-root.sh)
-with its matching source revision, inputs and toolchain. The script supplies
-the same absolute build paths in a private mount namespace.
 
 The output carries `bin/onboard-simulation-control`, its adjacent `build.json`,
 four directly importable CPython 3.12 Plant modules under
@@ -219,7 +157,9 @@ The embedded interpreter uses the CPython standard library and the explicit
 include the checkout root and the locked development environment's package
 directory in `PYTHONPATH`.
 
-## Reproduce the first software slice
+<a id="reproduce-the-first-software-slice"></a>
+
+## Component checks
 
 Use a clean Linux checkout with the toolchain in `rust-toolchain.toml`,
 Python 3.12+, a C compiler and permission to create user and mount namespaces
@@ -233,7 +173,9 @@ The check prepares the pinned Hardware Interface SDK under `target/inputs/`
 and uses the same archive to build a separate client and assembly in a temporary
 directory. Source crates go to `target/package/`. The native Operator used
 by the checks goes to `target/verification/onboard-robot-control-operator`.
-A successful check replaces both generated directories. The
+A successful check replaces both generated directories.
+
+The
 client and teaching policy depend only on the packaged Robot Control SDK.
 The test assembly uses the packaged Core, managed host and policies with this repository's HD1910 driver.
 Two configurations drive a PTY through the production Unix socket. The check
@@ -259,15 +201,21 @@ A mode supplies the policy horizon, parallelism, scratch size, send budget
 and missing-candidate action. Its ordered policy state receives immutable
 feedback, the confirmed prefix and the first replaceable slot. The evaluator
 works from that observation and a fixed state snapshot. It can return several
-position candidates, indexed from the observation slot. Core chooses the
+position candidates, indexed from the observation slot.
+
+Core chooses the
 newest eligible observation available before the current slot's cutoff. It
 rechecks confirmed predecessor, validity through the device deadline, and
 the current limits. Late results can contribute to later slots of their
 original reference. The mode can qualify a hold from observed positions when
-a reference still covers the slot. When no eligible row wins and the mode
+a reference still covers the slot.
+
+When no eligible row wins and the mode
 protects, an on-time failure from that slot can appear in its original receipt
 as a policy state, evaluation, position range, or action rejection. Missing or
-uncertain feedback closes ordinary submission. Revocation fences the device
+uncertain feedback closes ordinary submission.
+
+Revocation fences the device
 while outstanding evaluations retain their original workspaces until they
 finish. Revocation wakes a tracking thread waiting for a policy result so the
 original slot can settle before its cutoff. Closing the activation reaches device protection
@@ -292,11 +240,15 @@ The external fixtures replay both fragment result orders, late suffixes and an
 original reference retransmission. The prefix replay checks the same adopted
 transaction with unchanged, missing, expired and qualified physical evidence.
 Both observe selected positions and protection on the HD1910 driver's PTY.
-Each pending evaluation owns a preallocated result slot. Core timestamps each
+Each pending evaluation owns a preallocated result slot.
+
+Core timestamps each
 fragment as it accepts it into that slot. The tracking thread can collect an
 accepted fragment while another worker is publishing. It considers the
 timestamps even when it resumes after the cutoff. A result accepted at or after
-the cutoff can contribute to a later eligible slot. The non-stop GDB replay
+the cutoff can contribute to a later eligible slot.
+
+The non-stop GDB replay
 exercises these cases and release during reference publication. It uses a
 packaged x86-64 release consumer built with the
 [separate consumer instructions](docs/walk-model.md).
@@ -311,7 +263,9 @@ A teaching client submits `Command::Playback` with joint waypoints timed from
 zero. The client owns recording, file parsing and trajectory selection. The
 assembly selects `ReferenceInput::Playback`, supplies each joint's velocity and
 tracking-error bounds, and installs `onboard_robot_control_teaching::Teaching`
-or its own `ControlPolicy`. Core validates the input and retimes each segment
+or its own `ControlPolicy`.
+
+Core validates the input and retimes each segment
 on one clock for all joints before reserving the original slot range. The
 teaching policy interpolates one candidate for the assigned slot. Core checks
 the candidate against current position, velocity and torque feedback and
@@ -333,11 +287,15 @@ The Core rejects that slot before it reaches the device.
 coordinates. Onboard selects `LocomotionReference::Walk`, sets velocity and timing
 bounds, and supplies the selected `ControlPolicy` and its pre-sampled body
 feedback. The sampler publishes calibrated angular velocity and projected unit
-gravity with an interval that includes clock uncertainty. Core checks that the
+gravity with an interval that includes clock uncertainty.
+
+Core checks that the
 inertial interval and the joint batch are coherent and remain qualified through
 the adoption deadline. A withdrawal invalidates pending candidates based on the
 old frame, including when a fresh sample arrives before dispatch.
-Core rechecks the admission frame before opening a Walk grant. The original
+Core rechecks the admission frame before opening a Walk grant.
+
+The original
 application stays pending while the device generation and durable record are
 being prepared. If admission evidence is lost, Core fences any acquired device
 generation and settles the same application.
@@ -348,7 +306,7 @@ prepares and warms its inference tensors, and projects the qualified feedback
 into the versioned actor layout. `QueryMode` returns the digest computed from
 the actual selected file to a source that can use the assembled mode.
 See the [Walk model contract](docs/walk-model.md) and
-[M3.2 input identities](docs/m32-inputs.md). The [historical latency baseline](docs/performance-baseline.md) describes the earlier PTY measurement.
+[M3.2 input identities](docs/m32-inputs.md). The [software latency measurement method](docs/performance-baseline.md) describes the earlier PTY measurement.
 
 ## Reproduce the ARM64 software packages
 
@@ -377,17 +335,23 @@ this repository. The driver qualifies the configured write limits for each motor
 
 Each Fleet driver has a bounded receipt capacity. Continuous control retires
 confirmed position-cycle receipts after publication. It retains public motion
-receipts until their outcomes are durable. Fleet revocation returns a
+receipts until their outcomes are durable.
+
+Fleet revocation returns a
 generation fence result. Ordinary handback also requires a fresh stopped
 read of the granted joint scope.
-The record preserves confirmed fencing for the original grant. After a process
+The record preserves confirmed fencing for the original grant.
+
+After a process
 restart the Core can complete stopped handoff when the same device instance
 can qualify and fence the original generation, while original command adoption and prior release results
 retain their recorded evidence.
 If interruption leaves reference publication unconfirmed, the original
 operation reports `ReferenceUnconfirmed` with its allocated transaction range.
 Original slot queries preserve recorded device results and report unknown
-adoption when no writer or durable evidence remains. Queries stay pending
+adoption when no writer or durable evidence remains.
+
+Queries stay pending
 while the slot writer drains, including after physical handoff. The first-release
 ledger uses schema version 1.
 

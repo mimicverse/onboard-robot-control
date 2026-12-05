@@ -5,19 +5,13 @@ SPDX-License-Identifier: GPL-3.0-only
 
 # Walk model contract
 
-The assembly selects a self-contained ONNX file and its `manifest.json`, a
-native ONNX Runtime shared library supporting API 26, the calibrated joint
-mapping and the Walk mode budgets. The assembly opens the library once with
-`Runtime::open` and loads each selected artifact with `Runtime::load`.
-The loader hashes the bytes it passes to the CPU inference session, checks
-the manifest and ONNX tensor and semantic metadata, and warms the session.
-Opening the runtime fails if the process already installed an ONNX Runtime API.
-The selected native library remains loaded for the lifetime of the process.
-The assembly owns process-wide environment options. Each Walk session uses
-the runtime's CPU provider and its own configured inference threads.
-The Core checks the policy's layout against the actual fleet before it opens
-the run binding. It serves `QueryMode { binding, mode }` over the SDK
-connection and reports the digest from the loaded policy.
+A Walk policy takes a body velocity command and feedback from the body and joints. It returns 23 target joint positions.
+
+To load a policy, supply a self-contained ONNX model, its `manifest.json`, a calibrated joint mapping, the Walk timing budgets and an ONNX Runtime shared library for API 26. Open the library once with `Runtime::open`. Load each policy with `Runtime::load`.
+
+The CPU loader hashes the bytes it will run, checks the tensor and semantic metadata, then warms the session. The process keeps ONNX Runtime loaded. Each Walk session configures its own inference threads. Core checks the model layout against the fleet before opening the run binding. Use `QueryMode { binding, mode }` to read the loaded digest.
+
+## Manifest and model metadata
 
 | Manifest field | Required value |
 | --- | --- |
@@ -30,26 +24,17 @@ connection and reports the digest from the loaded policy.
 | `position_joints`, `velocity_joints`, `action_joints` | Three ordered arrays of the same 23 unique model joint names |
 | `reset` | `zero_action_current_velocity_then_previous` |
 
-The ONNX properties `observation_names`, `joint_pos_names`, `joint_vel_names`
-and `joint_names` repeat the corresponding manifest terms and joint orders
-as comma-delimited names. The actor graph includes any trained observation
-normalization. Its input frame uses forward, left and up as positive robot
-body axes. The ONNX must contain exactly one `mg_command_semantics` property
-with value `forward_m_per_s,lateral_m_per_s,yaw_rad_per_s`. That order matches
-forward velocity, leftward velocity and right-hand yaw speed. The loader
-checks the property in the hashed model before starting the inference session.
-The model must also supply finite `default_joint_pos`
-and `action_offset` vectors and a finite nonzero `action_scale` vector, all in
-action order. A scalar action scale applies to all joints. Relative positions
-subtract the model home in model position order. The first observation uses
-measured joint velocity and zero raw actions. Each later observation uses the
-preceding observation's measured velocity and the last confirmed raw actions.
-A discontinuity in observations makes the candidate ineligible. Each output
-is a raw action.
-The policy computes the absolute target as `raw * action_scale + action_offset`.
-It applies any named `position_target_limits_rad` from the model before
-returning the targets in fleet order. Core separately enforces the physical
-joint limits, time, authorization and evidence of the run binding.
+### Observation and action order
+
+Use the manifest’s comma-delimited order for `observation_names`, `joint_pos_names`, `joint_vel_names` and `joint_names`. The actor uses a forward-left-up body frame and applies its trained observation normalization. Declare `mg_command_semantics=forward_m_per_s,lateral_m_per_s,yaw_rad_per_s` exactly once in the model. The loader checks the same bytes it hashes.
+
+Supply finite `default_joint_pos` and `action_offset` vectors and a nonzero finite `action_scale` in action order. A scalar scale applies to all joints. For each observation:
+
+1. Subtract HOME from the measured positions in model position order. For the first sample use current measured velocity and zero raw actions.
+2. On subsequent samples use the previous measured velocity and the last confirmed raw actions. A discontinuity invalidates the candidate.
+3. Convert each raw output to a target with `raw * action_scale + action_offset`. Apply any named `position_target_limits_rad` and return the targets in fleet order. Core enforces the physical limits, deadline and grant separately.
+
+### Bind the policy to a fleet
 
 Onboard passes `Joint` mappings in the calibrated fleet feedback order and selects
 `LocomotionReference::Walk` through the managed Runtime. Its policy state factory calls
@@ -69,28 +54,22 @@ Runtime library alongside the configured model and manifest. The managed host
 and Core have no ONNX Runtime dependency. Use the standard `QueryMode` call
 to compare the loaded digest with the selected manifest before taking a grant.
 
-Each `Command::Walk` holds one velocity request over its bounded slot count.
-An active grant can schedule more Walk submissions with increasing sequence
-numbers on the same grid, within the grant expiry and mode slot limit. Once
-a tick selects a newer velocity, older Walk submissions cannot supply any
-later targets. Their unused slots keep their original numbers and settle as
-skipped. Send the next reference before the newer submission expires or runs
-out of slots. A missing reference closes the grid and starts protection and
-the normal handback checks.
-Each operation has its own submission and slot receipts. A slot receipt records
-device command adoption. An authorized observer can also read timed joint
-positions and velocities using the observation stream. A skill that requires
-body displacement or a stopped body needs a separately qualified body-motion
-measurement. The Walk policy's body observation supplies angular velocity and
-projected gravity for evaluation.
+### Command timing and receipts
+
+Each `Command::Walk` holds one velocity request for a bounded number of slots. Under the same grant, submit updates with increasing sequence numbers on the same grid, within the grant expiry and mode slot limit. Once a tick selects the new velocity, earlier submissions stop supplying targets. Their unused slots keep their original numbers and settle as skipped. Send the next reference before the current one expires or runs out of slots. A missing reference closes the grid and starts protection and handback checks.
+
+Each operation has its own submission and slot receipts. A slot receipt tells you which command the device adopted. For joint positions and velocities, read the timed observation stream as an authorized observer. To establish body displacement or a stopped body, use a separately qualified body-motion measurement. The Walk policy uses angular velocity and projected gravity for evaluation.
 
 The provider accepts the original device transaction under the live grant and
 observation epoch guards supplied by Core. Withdrawal before acceptance leaves
 the transaction unaccepted. Once accepted, the provider retains the original
 transaction and checks the device generation and cutoff at transmission.
-The provider releases both guards before device I/O. Protection can fence
+The provider releases both guards before device I/O.
+
+Protection can fence
 the device generation independently of the active submission. Handoff also
 requires access to the ordinary device handle and fresh stopped evidence.
+
 An admission refusal with no original provider receipt denies the slot.
 An accepted request retains the provider's per-axis transmission and adoption
 results, including uncertain effects. An interruption before receipt settlement
@@ -180,14 +159,9 @@ python3 ci/fixtures/walk_model.py "$consumer/target/release" \
     "$ONNX_RUNTIME_LIBRARY" "$consumer/models"
 ```
 
-The fixture launches the managed host with a typed profile and a 23-axis PTY
-and uses the packaged SDK over its ordinary Unix socket. Its exported actors verify
-nonzero observation and action origins, ordered scales, model target limits,
-raw action history, continuity across separate Walk submissions and model
-selection. Pass an optional incompatible native runtime as the fourth argument
-to check architecture rejection before any device traffic. M3.2 field qualification binds the
-production model bytes and target limits, the Onboard calibration and the
-actual inertial source and timing budgets.
+The fixture runs the managed host against a 23-axis pseudo-terminal and connects with the packaged SDK over a Unix socket. Its actors exercise observation origins, action offsets and scales, target limits, action history, model selection and continuity across submissions. Pass an incompatible native runtime as a fourth argument to verify that it is rejected before device traffic.
+
+For a robot installation, qualify the selected model bytes and limits with that installation's calibrated joint mapping, inertial feedback and timing budgets.
 
 ## Finite Walk plans
 
@@ -240,14 +214,18 @@ offset before warming the actor.
 
 Use the same `locomotion-artifact` example for export and cold qualification. The
 posture JSON contains `reference`, `direction`, and `limits`. The direction
-uses the stable transition ID in [M3.2 inputs](m32-inputs.md). Supply positive
+uses the stable transition ID in [M3.2 inputs](m32-inputs.md).
+
+Supply positive
 `entry_joint_error_rad`, `entry_gravity_error_rad`,
 `entry_angular_speed_rad_per_s`, `tracking_gravity_error_rad`, and
 `tracking_angular_speed_rad_per_s` from the target assembly. The two speed
 limits apply to the magnitude of the measured body angular velocity.
 An assembly can explicitly set `active_motion_angular_speed` to `"finite"`
 when its qualified moving phase uses orientation protection with finite angular
-velocity feedback. The model's verified settle and movement times define the
+velocity feedback.
+
+The model's verified settle and movement times define the
 start and end of that phase. The numeric entry and tracking limits still apply
 at entry, during settle, and from the first terminal slot onward. The configured
 tracking gravity limit applies throughout tracking.
@@ -288,6 +266,4 @@ the authority, first device transaction, original board boot and time,
 period, and slot count. Final results add closure time, reason and adopted
 slot count. After an interrupted reply, query the original Submit number.
 Release and the original Acquire report the existing handback independently.
-Body motion effect requires actual observations from the same world or
-device with the same board clock, activation and interval. Treat a missing
-height, posture or contact observation as unknown effect.
+To verify the physical effect, match observations to the world or device, board clock, activation and interval of the command. If the required height, posture or contact reading is missing, record the effect as unknown.
