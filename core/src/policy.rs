@@ -801,8 +801,13 @@ impl Tracking {
                 goal.position_rad = position;
             }
         } else if config.missing == MissingCandidate::HoldObserved {
-            for (goal, (_, sample)) in goals.iter_mut().zip(self.axes.select(&batch.samples)) {
-                goal.position_rad = sample.as_ref().unwrap().position_rad.unwrap();
+            for ((goal, joint), (_, sample)) in goals
+                .iter_mut()
+                .zip(self.axes.select(layout))
+                .zip(self.axes.select(&batch.samples))
+            {
+                let observed = sample.as_ref().unwrap().position_rad.unwrap();
+                goal.position_rad = observed.clamp(joint.range.min_rad, joint.range.max_rad);
             }
         } else {
             let reason = current_rejection

@@ -759,7 +759,12 @@ impl Body {
                 if !device.plant.powered_handoff_supported()? {
                     return Err(invalid("Powered handoff lost real ground support"));
                 }
-                self.validate_handoff_feedback(&frame, &scope, &limits)?;
+                self.validate_handoff_feedback(
+                    &frame,
+                    &scope,
+                    &limits,
+                    preparation.feedback_limit_margin_rad,
+                )?;
                 let (encoder_positions, _) = frame.joint_feedback();
                 let elapsed = phase.ramp_elapsed(frame.pose.step, shared.timestep)?;
                 let ready = phase.sample_ready(&frame, &spec, elapsed);
@@ -889,16 +894,31 @@ impl Body {
         frame: &Sample,
         scope: &[usize],
         limits: &[[f64; 2]],
+        feedback_limit_margin_rad: f64,
     ) -> io::Result<()> {
         let (encoder_positions, encoder_velocities) = frame.joint_feedback();
         for &axis in scope {
             let [minimum, maximum] = limits[axis];
+            let (min_feedback, max_feedback) = if feedback_limit_margin_rad > 0.0 {
+                (
+                    minimum - feedback_limit_margin_rad,
+                    maximum + feedback_limit_margin_rad,
+                )
+            } else {
+                (minimum, maximum)
+            };
             let position = encoder_positions[axis];
             let name = &self.binding.joints[axis].name;
-            if !(minimum..=maximum).contains(&position) {
-                return Err(invalid(&format!(
-                    "Powered handoff feedback for {name}: position {position} rad outside [{minimum}, {maximum}]"
-                )));
+            if !(min_feedback..=max_feedback).contains(&position) {
+                return Err(invalid(&if feedback_limit_margin_rad > 0.0 {
+                    format!(
+                        "Powered handoff feedback for {name}: position {position} rad outside [{minimum}, {maximum}] (+/- {feedback_limit_margin_rad} rad feedback margin)"
+                    )
+                } else {
+                    format!(
+                        "Powered handoff feedback for {name}: position {position} rad outside [{minimum}, {maximum}]"
+                    )
+                }));
             }
             if !encoder_velocities[axis].is_finite()
                 || !frame.positions[axis].is_finite()
@@ -1244,7 +1264,10 @@ impl Body {
                     "MuJoCo preload requires fresh disabled-axis feedback",
                 )));
             }
-            positions[0] = sample.positions[axis];
+            let [minimum, maximum] = self.binding.joints[axis]
+                .position_limits_rad
+                .ok_or_else(|| not_sent(invalid("The bound joint has no position limits")))?;
+            positions[0] = sample.positions[axis].clamp(minimum, maximum);
             *pose = sample.pose;
         }
         device.sample = None;
@@ -1309,10 +1332,13 @@ impl Body {
         Ok(adopted)
     }
 
-    fn hold_positions(batch: &Batch, scope: &[usize]) -> io::Result<Vec<f64>> {
+    fn hold_positions(&self, batch: &Batch, scope: &[usize]) -> io::Result<Vec<f64>> {
         scope
             .iter()
             .map(|&index| {
+                let [minimum, maximum] = self.binding.joints[index]
+                    .position_limits_rad
+                    .ok_or_else(|| invalid("The bound joint has no position limits"))?;
                 batch.samples[index]
                     .1
                     .as_ref()
@@ -1320,6 +1346,7 @@ impl Body {
                     .filter(|feedback| !feedback.torque_enabled && !feedback.alarm)
                     .and_then(|feedback| feedback.position_rad)
                     .filter(|position| position.is_finite())
+                    .map(|position| position.clamp(minimum, maximum))
                     .ok_or_else(|| {
                         invalid("MuJoCo preload requires prepared feedback with torque off")
                     })
@@ -1645,7 +1672,7 @@ impl JointControl for Body {
         let actuation = cycle.actuation;
         let targets = match self.positions(&scope, &command)? {
             Some(positions) => Ok(Targets::Positions(positions)),
-            None => Self::hold_positions(&cycle.batch, &scope).map(Targets::Hold),
+            None => self.hold_positions(&cycle.batch, &scope).map(Targets::Hold),
         };
         before(deadline)?;
         let qualified = guard()?;

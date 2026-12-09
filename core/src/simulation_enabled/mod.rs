@@ -94,6 +94,7 @@ pub struct PoweredHandoffPreparation {
     pub next_mode: String,
     pub axes: Vec<api::PoweredEntryAxis>,
     pub stopped_velocity_rad_per_s: f64,
+    pub feedback_limit_margin_rad: f64,
     pub stop_confirmation: BodyStopConfirmation,
     pub end: Instant,
 }
@@ -796,6 +797,7 @@ impl<B: Device> Core<B> {
                 .powered_entry()
                 .ok_or_else(|| invalid("receiving policy has no qualified powered entry"))?,
             stopped_velocity_rad_per_s: body.stopped_velocity_rad_per_s,
+            feedback_limit_margin_rad: body.feedback_limit_margin_rad,
             stop_confirmation: body.stop_confirmation,
             end: preparation_end,
         };
