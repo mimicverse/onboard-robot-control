@@ -25,33 +25,30 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: Check hardware-neutral disclosure hygiene
-        run: python3 -B ci/check_disclosure.py --repo .
-      - name: Lint shell scripts
-        run: shellcheck ci/*.sh
       - name: Fetch the locked Hardware Interface SDK
         env:
           GH_TOKEN: ${{ github.token }}
-          ONBOARD_SDK_RELEASE_TAG: ${{ inputs.sdk_release_tag || vars.ONBOARD_SDK_RELEASE_TAG || 'v0.4.0' }}
+          ONBOARD_SDK_RELEASE_TAG: ${{ inputs.sdk_release_tag || vars.ONBOARD_SDK_RELEASE_TAG || 'v0.4.1' }}
         run: |
           sdk_dir=$(mktemp -d "$RUNNER_TEMP/onboard-sdks.XXXXXX")
           gh release download --repo mimicverse/onboard --dir "$sdk_dir" \
             --pattern 'onboard-hardware-sdk-*.crate' -- "$ONBOARD_SDK_RELEASE_TAG"
+          (cd "$sdk_dir" && sha256sum onboard-*.crate | sort) > "$RUNNER_TEMP/consumed-sdk-sha256.txt"
+          cat "$RUNNER_TEMP/consumed-sdk-sha256.txt"
           printf 'ONBOARD_SDK_DIR=%s\n' "$sdk_dir" >> "$GITHUB_ENV"
-      - name: Verify Robot Control workspace and packaged crates
-        run: ci/check.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: consumed-sdk-sha256
+          path: ${{ runner.temp }}/consumed-sdk-sha256.txt
+          if-no-files-found: error
       - name: Install CPython 3.12 development headers and MuJoCo test dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends python3.12-dev python3-pip
-          python3.12 -m pip install --break-system-packages --require-hashes -r simulation/mujoco/requirements-linux-x86_64-cp312.txt
-      - name: Run MuJoCo actuator unit tests
-        run: python3.12 -B -m unittest simulation/mujoco/test_actuator.py
-      - name: Verify Simulation Control formatting, lints, and unit tests
+          python3.12 -m pip install --break-system-packages --only-binary=:all: --require-hashes \
+            -r simulation/mujoco/requirements-linux-x86_64-cp312.txt
+      - name: Verify Robot Control workspace, simulation control, and packaged crates
         env:
+          SIM_PYTHON: /usr/bin/python3.12
           PYO3_PYTHON: /usr/bin/python3.12
-          CARGO_TARGET_DIR: ${{ runner.temp }}/sim-control-target
-        run: |
-          cargo fmt --manifest-path simulation/control/Cargo.toml --all -- --check
-          cargo clippy --manifest-path simulation/control/Cargo.toml --all-targets --locked -- -D warnings
-          cargo test --manifest-path simulation/control/Cargo.toml --locked
+        run: ci/check.sh --with-simulation

@@ -6,8 +6,8 @@
 use onboard_hardware_sdk::{
     Adoption, CommandBackend, Generation, HardwareBackend, Transaction, Transmission,
     joint::{
-        AxisReceipt, Batch, Binding, Feedback, Command as JointCommand, Control as JointControl, Receipt as JointReceipt,
-        Revocation as JointRevocation, Goal, Joint,
+        AxisReceipt, Batch, Binding, Command as JointCommand, Control as JointControl, Feedback,
+        Goal, Joint, Receipt as JointReceipt, Revocation as JointRevocation,
     },
 };
 use std::{

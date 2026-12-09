@@ -121,7 +121,7 @@ directory that contains the library.
 
 ```sh
 ci/prepare.sh
-CONTROL_SDK="$ONBOARD_SDK_DIR/onboard-robot-control-sdk-0.1.0.crate"
+CONTROL_SDK="$ONBOARD_SDK_DIR/onboard-robot-control-sdk-0.2.0.crate"
 cargo fetch --locked --target x86_64-unknown-linux-gnu --manifest-path simulation/control/Cargo.toml
 python3 ci/build_simulation.py --python "$CPYTHON" --control-sdk "$CONTROL_SDK" \
   --wheelhouse "$WHEELHOUSE" --target-dir "$CARGO_TARGET" --destination "$OUTPUT"

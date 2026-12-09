@@ -7,8 +7,8 @@ use crate::{
     operation_wait::{QueryLock, Readback, Waiters},
 };
 use onboard_robot_control_sdk::{
-    BootTime, Command, Operation, OperationKind, Outcome, ReleaseTarget, Request, SimulationReset,
-    SimulationResetOutcome, SimulationResetTarget, WalkGrid,
+    BootTime, Command, Operation, OperationKind, Outcome, ReleaseTarget, Request,
+    SimulationResetOutcome, WalkGrid,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
@@ -81,6 +81,7 @@ impl GrantRow {
             grant: self.id,
             device_generation,
             handed_back: false,
+            world_reset_verified: false,
             evidence: "original simulation world retired without confirmed handback".into(),
         })
     }
@@ -325,27 +326,6 @@ impl Record {
             _exclusive: exclusive,
         })
     }
-    pub fn query_idle_reset(
-        &self,
-        namespace: &str,
-        number: u64,
-    ) -> io::Result<(Option<SimulationResetTarget>, SimulationResetOutcome)> {
-        self.read(None, |db| {
-            let stored: Option<(Vec<u8>, Vec<u8>)> = db
-                .query_row(
-                    "SELECT request,outcome FROM operations WHERE source=? AND kind='simulation_reset' AND number=?",
-                    params![namespace, number.to_string()],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()
-                .map_err(io::Error::other)?;
-            match stored {
-                Some((body, outcome)) => Ok((serde_json::from_slice::<SimulationReset>(&body)?.target,
-                    serde_json::from_slice(&outcome)?)),
-                None => Ok((None, SimulationResetOutcome::NotFound)),
-            }
-        })
-    }
 
     pub fn occupied(&self) -> io::Result<Vec<OccupiedGrant>> {
         let db = self.db.lock().unwrap();
@@ -525,7 +505,7 @@ impl Record {
         Ok(Some((id, outcome)))
     }
 
-    fn read<T>(
+    pub(crate) fn read<T>(
         &self,
         readback: Option<&Readback<'_>>,
         lookup: impl FnOnce(&Connection) -> io::Result<T>,
@@ -1346,6 +1326,7 @@ fn successor_protection_and_powered_transfer_share_one_durable_occupancy() {
                 grant: next,
                 device_generation: Some(101),
                 handed_back,
+                world_reset_verified: false,
                 evidence: "Measured stop".into(),
             };
             // The old owner was captured before the transfer. Its Release
@@ -1508,6 +1489,7 @@ fn successor_protection_and_powered_transfer_share_one_durable_occupancy() {
                     grant: next,
                     device_generation: Some(101),
                     handed_back: false,
+                    world_reset_verified: false,
                     evidence: "original simulation world retired without confirmed handback".into(),
                 };
                 assert_eq!(record.closed_or_pending("receiver", next).unwrap(), retired);
@@ -1563,6 +1545,7 @@ fn simulation_reset_keeps_the_registered_pose_on_retry_conflict_and_restart() {
         .unwrap()
     };
     use crate::simulation_enabled::IdleResetEntry;
+    use onboard_robot_control_sdk::{SimulationReset, SimulationResetTarget};
     let record = open();
     let mut request = SimulationReset {
         binding: "world".into(),

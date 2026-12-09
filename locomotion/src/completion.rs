@@ -54,7 +54,7 @@ pub(super) struct ReceivingPolicy {
     pub entry: WalkEntry,
     pub min_gravity_alignment: f64,
     pub settling: SettlingLimits,
-    pub standing_joint_error_rad: f64,
+    pub bipedal_joint_error_rad: f64,
     pub blend: Duration,
 }
 
@@ -159,7 +159,7 @@ impl CompletionState {
                             .zip(axis.bipedal_home)
                             .is_some_and(|(sample, target)| {
                                 (sample.position_rad - target).abs()
-                                    < receiver.standing_joint_error_rad
+                                    < receiver.bipedal_joint_error_rad
                             })
                     });
                 let (onset, stable) = self.stable(upright, frame.elapsed);

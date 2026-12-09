@@ -30,7 +30,6 @@ impl<B: Device> Core<B> {
             .gate
             .lock()
             .unwrap()
-            .phase
             .owner()
             .filter(|owner| owner.grant == grant)
             .map(|owner| owner.admitted);

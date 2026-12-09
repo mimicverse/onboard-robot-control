@@ -12,7 +12,7 @@ repository.workspace = true
 
 [dependencies]
 libloading = "=0.9.1"
-onboard-robot-control-sdk = { path = "../sdk", version = "=0.1.0" }
+onboard-robot-control-sdk = { path = "../sdk", version = "=0.2.0" }
 ort = { version = "=2.0.0-rc.13", default-features = false, features = ["alternative-backend", "api-26", "std"] }
 prost = "=0.14.6"
 serde.workspace = true

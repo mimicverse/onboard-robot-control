@@ -4,10 +4,11 @@
 use crate::{
     Core, DeviceProjections, GimbalMode, ModeScope, SessionSource,
     body::BodyFrame,
-    device::{Acquired, Device, hw_tx},
+    device::{Acquired, Device, hw_tx, map_adoption, map_transmission},
     grant::{Gate, Owner, SubmissionAuthority, dispatch_gate},
     invalid,
     policy::Tracking,
+    read_boot_id,
     session::Connection,
 };
 use onboard_hardware_sdk::{
@@ -146,9 +147,7 @@ where
         record_path: &Path,
         prepare: impl FnOnce() -> io::Result<(G, Option<GimbalBody<G>>)>,
     ) -> io::Result<Arc<Self>> {
-        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?
-            .trim()
-            .to_owned();
+        let boot = read_boot_id()?;
         binding.validate_config()?;
         if !matches!(&binding.config.device, crate::DeviceBinding::Gimbal { .. }) {
             return Err(invalid("gimbal host requires a gimbal run binding"));
@@ -178,7 +177,7 @@ where
             DeviceProjections {
                 stop_read: (),
                 body_handback: None,
-                body_cancel_reset: None,
+                body_cancel_reset: crate::simulation::CancelResetSlot::none(),
                 body_dynamics: crate::simulation::DynamicsSlot::none(),
                 body_observations: None,
                 gimbal_attitude: attitude,
@@ -398,8 +397,7 @@ where
         core.record
             .save_submission(id, &unknown_submission(transaction), false)?;
         let stop = matches!(prepared.command, GimbalCommand::Stop);
-        let mut device = match lock_gimbal_device(core, stop, prepared.end, prepared.status_budget)
-        {
+        let mut device = match lock_gimbal_device(core, stop, prepared.end) {
             Ok(device) => device,
             Err(reason) => return Ok(Outcome::Denied(reason.into())),
         };
@@ -595,7 +593,6 @@ struct PreparedGimbalCommand {
     owner: SubmissionAuthority,
     end: Instant,
     command: GimbalCommand,
-    status_budget: Duration,
     max_report_age: Option<Duration>,
 }
 
@@ -645,7 +642,6 @@ where
         owner,
         end,
         command,
-        status_budget: mode.status_budget,
         max_report_age: body.map(|body| body.max_report_age),
     })
 }
@@ -654,7 +650,6 @@ fn lock_gimbal_device<G: Control + Send + 'static>(
     core: &Core<GimbalDevice<G>>,
     stop: bool,
     end: Instant,
-    status_budget: Duration,
 ) -> Result<MutexGuard<'_, GimbalDevice<G>>, &'static str>
 where
     G::Fence: 'static,
@@ -667,7 +662,7 @@ where
                 if remaining.is_zero() {
                     return Err("gimbal STOP deadline expired waiting for the device owner");
                 }
-                thread::park_timeout(remaining.min(status_budget));
+                thread::sleep(remaining.min(Duration::from_millis(1)));
             }
             Err(_) => return Err("gimbal device owner is busy"),
         }
@@ -814,22 +809,5 @@ fn close_live_gimbal_grant<G: Control + Send + 'static>(
     };
     if let Some(live) = live {
         let _ = core.close(&live, None);
-    }
-}
-
-fn map_transmission(transmission: hw::Transmission) -> Transmission {
-    match transmission {
-        hw::Transmission::Sent => Transmission::Sent,
-        hw::Transmission::NotSent => Transmission::NotSent,
-        hw::Transmission::PartialOrUnknown => Transmission::PartialOrUnknown,
-    }
-}
-
-fn map_adoption(adoption: hw::Adoption) -> Adoption {
-    match adoption {
-        hw::Adoption::Adopted => Adoption::Adopted,
-        hw::Adoption::AlreadySatisfied => Adoption::AlreadySatisfied,
-        hw::Adoption::NotAdopted => Adoption::NotAdopted,
-        hw::Adoption::Unknown => Adoption::Unknown,
     }
 }

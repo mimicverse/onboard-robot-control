@@ -11,6 +11,7 @@ pub fn monotonic_ns() -> u64 {
     t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
 }
 
+/// Boot-scoped monotonic timestamp identifying one deadline or observation instant.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BootTime {
@@ -74,6 +75,7 @@ pub struct SimulationResetReport {
     pub target: Option<SimulationResetTarget>,
 }
 
+/// Lifecycle state reported by the local control management endpoint.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum ManagedState {
     Standby,
@@ -105,6 +107,7 @@ impl BootTime {
     }
 }
 
+/// Kind of idempotent control operation referenced by [`Operation`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum OperationKind {
     Acquire,
@@ -114,6 +117,7 @@ pub enum OperationKind {
     Slot(u32),
 }
 
+/// Stable identifier of an idempotent control operation within a client session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Operation {
@@ -180,6 +184,7 @@ pub enum GimbalJointTarget {
     Roll(f32),
 }
 
+/// Device or motion command submitted under an active control grant.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Command {
@@ -244,6 +249,7 @@ pub enum WaitCondition {
     Handback,
 }
 
+/// Client request framed over the local Robot Control Unix socket.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Request {
@@ -573,6 +579,8 @@ pub enum Outcome {
         grant: u64,
         device_generation: Option<u64>,
         handed_back: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        world_reset_verified: bool,
         evidence: String,
     },
     Mode {

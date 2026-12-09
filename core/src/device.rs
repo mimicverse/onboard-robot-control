@@ -43,22 +43,6 @@ pub enum BodyStopTime {
 /// Axis observations must begin during this call and finish by its deadline.
 pub type BodyStopRead<B> = fn(&mut B, Instant) -> io::Result<(joint::Batch, BodyStopTime)>;
 
-/// Isolate with the protection deadline, then request authorization before resetting the world.
-/// The caller owns the Core gate; the provider must also exclude newer device writers.
-pub type BodyCancelReset<R> = fn(
-    &R,
-    u64,
-    Instant,
-    &mut ResetProgress,
-    &mut dyn FnMut() -> io::Result<Instant>,
-) -> io::Result<()>;
-
-/// Physical facts known by a simulation backend even when the callback fails.
-pub struct ResetProgress {
-    pub fenced: bool,
-    pub started: bool,
-}
-
 /// The latest explicit cancellation with durable handback for an assembled body.
 #[derive(Default)]
 pub struct BodyHandbackNotice {
@@ -324,7 +308,7 @@ impl<B: JointControl + Send + 'static> Device for B {
         fenced: &mut bool,
         recover: bool,
     ) -> io::Result<&'static str> {
-        let requirement = if recover && *fenced && core.body_cancel_reset.is_some() {
+        let requirement = if recover && *fenced && core.body_cancel_reset.is_configured() {
             FeedbackRequirement::RecoveringSimulationStop
         } else {
             FeedbackRequirement::Settling
@@ -742,17 +726,8 @@ impl<B: JointControl + Send + 'static> Core<B> {
             axes.push(AxisOutcome {
                 joint: joint.device.name.clone(),
                 axis: a.id,
-                transmission: match a.transmission {
-                    hw::Transmission::Sent => api::Transmission::Sent,
-                    hw::Transmission::NotSent => api::Transmission::NotSent,
-                    hw::Transmission::PartialOrUnknown => api::Transmission::PartialOrUnknown,
-                },
-                adoption: match a.adoption {
-                    hw::Adoption::Adopted => api::Adoption::Adopted,
-                    hw::Adoption::AlreadySatisfied => api::Adoption::AlreadySatisfied,
-                    hw::Adoption::NotAdopted => api::Adoption::NotAdopted,
-                    hw::Adoption::Unknown => api::Adoption::Unknown,
-                },
+                transmission: map_transmission(a.transmission),
+                adoption: map_adoption(a.adoption),
                 observed: Some(self.stamp(a.observed_at)?),
                 evidence: a.evidence.clone(),
             });
@@ -789,4 +764,21 @@ impl<B: Device> Core<B> {
 
 pub(super) fn hw_tx(tx: DeviceTransaction) -> hw::Transaction {
     hw::Transaction::new(hw::Generation(tx.generation), hw::RequestNumber(tx.request))
+}
+
+pub(crate) fn map_transmission(transmission: hw::Transmission) -> api::Transmission {
+    match transmission {
+        hw::Transmission::Sent => api::Transmission::Sent,
+        hw::Transmission::NotSent => api::Transmission::NotSent,
+        hw::Transmission::PartialOrUnknown => api::Transmission::PartialOrUnknown,
+    }
+}
+
+pub(crate) fn map_adoption(adoption: hw::Adoption) -> api::Adoption {
+    match adoption {
+        hw::Adoption::Adopted => api::Adoption::Adopted,
+        hw::Adoption::AlreadySatisfied => api::Adoption::AlreadySatisfied,
+        hw::Adoption::NotAdopted => api::Adoption::NotAdopted,
+        hw::Adoption::Unknown => api::Adoption::Unknown,
+    }
 }

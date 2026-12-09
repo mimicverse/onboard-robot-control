@@ -114,27 +114,56 @@ pub(super) fn qualify_entry(
     tracking.policy.evaluator.qualify_entry(&feedback, sample)
 }
 
-struct Workspace {
-    state: Vec<f64>,
+struct WorkspaceInputs {
     adopted: Vec<AdoptedSlot>,
     previous_action: Vec<f64>,
     previous_targets: Vec<f64>,
+}
+
+struct Workspace {
+    inputs: WorkspaceInputs,
+    state: Vec<f64>,
     positions: Vec<f64>,
     actions: Vec<f64>,
     control: Vec<StepControl>,
 }
 
-struct Job {
-    slot: usize,
+struct JobHeader {
     sequence: u64,
-    stage: MotionStage,
     target: Arc<Target>,
     elapsed: Duration,
     remaining_slots: u32,
-    batch: Arc<joint::Batch>,
     body: Option<BodyObservation>,
     cutoff: Instant,
     deadline: Instant,
+}
+
+impl JobHeader {
+    fn observation<'a>(
+        &'a self,
+        inputs: &'a WorkspaceInputs,
+        feedback: &'a QualifiedBatch<'a>,
+    ) -> PolicyObservation<'a> {
+        PolicyObservation {
+            sequence: self.sequence,
+            reference: self.target.view(self.elapsed, self.remaining_slots),
+            feedback,
+            body: self.body,
+            adopted: &inputs.adopted,
+            previous_action: (!inputs.previous_action.is_empty())
+                .then_some(inputs.previous_action.as_slice()),
+            previous_targets_rad: &inputs.previous_targets,
+            cutoff: self.cutoff,
+            deadline: self.deadline,
+        }
+    }
+}
+
+struct Job {
+    slot: usize,
+    stage: MotionStage,
+    batch: Arc<joint::Batch>,
+    header: JobHeader,
     work: Workspace,
 }
 
@@ -181,7 +210,7 @@ fn evaluate(
     action_width: usize,
     axes: &PolicyAxes,
 ) -> Option<&'static str> {
-    if scheduler.is_closed() || Instant::now() >= job.deadline {
+    if scheduler.is_closed() || Instant::now() >= job.header.deadline {
         return None;
     }
     let work = &mut job.work;
@@ -189,18 +218,7 @@ fn evaluate(
         raw: &job.batch,
         axes,
     };
-    let observation = PolicyObservation {
-        sequence: job.sequence,
-        reference: job.target.view(job.elapsed, job.remaining_slots),
-        feedback: &feedback,
-        body: job.body,
-        adopted: &work.adopted,
-        previous_action: (!work.previous_action.is_empty())
-            .then_some(work.previous_action.as_slice()),
-        previous_targets_rad: &work.previous_targets,
-        cutoff: job.cutoff,
-        deadline: job.deadline,
-    };
+    let observation = job.header.observation(&work.inputs, &feedback);
     let snapshot = PolicySnapshot {
         observation,
         state: &work.state,
@@ -230,8 +248,8 @@ fn publish_result(
     }
     let mut slot = results[job.slot].lock().unwrap();
     *slot = Some(Fragment {
-        sequence: job.sequence,
-        deadline: job.deadline,
+        sequence: job.header.sequence,
+        deadline: job.header.deadline,
         available: Instant::now(),
         failure,
         work: job.work,
@@ -286,7 +304,13 @@ impl Fragment {
         cutoff: Instant,
         end: Instant,
     ) -> Result<Option<usize>, &'static str> {
-        let offset = (current.observation - self.sequence) as usize;
+        let Some(offset) = current
+            .observation
+            .checked_sub(self.sequence)
+            .and_then(|delta| usize::try_from(delta).ok())
+        else {
+            return Ok(None);
+        };
         if self.available >= cutoff || self.deadline < end {
             return Ok(None);
         }
@@ -371,9 +395,11 @@ impl Tracking {
         let axes = PolicyAxes::new(layout, scope);
         let axis_count = axes.count(layout.len());
         let horizon = config.horizon.get();
+        let lookahead_steps =
+            u32::try_from(horizon - 1).map_err(|_| invalid("fragment time horizon overflows"))?;
         let lookahead = mode
             .period
-            .checked_mul(config.horizon.get() as u32 - 1)
+            .checked_mul(lookahead_steps)
             .ok_or_else(|| invalid("fragment time horizon overflows"))?;
         let workers = config.workers.get();
         let pool = horizon
@@ -403,10 +429,12 @@ impl Tracking {
         let mut free = reserved(pool)?;
         for _ in 0..pool {
             free.push(Workspace {
+                inputs: WorkspaceInputs {
+                    adopted: reserved(horizon)?,
+                    previous_action: reserved(action_width)?,
+                    previous_targets: reserved(axis_count)?,
+                },
                 state: initialized(config.snapshot_words, 0.0)?,
-                adopted: reserved(horizon)?,
-                previous_action: reserved(action_width)?,
-                previous_targets: reserved(axis_count)?,
                 positions: initialized(width, f64::NAN)?,
                 actions: initialized(actions, f64::NAN)?,
                 control: initialized(horizon, StepControl::default())?,
@@ -491,18 +519,7 @@ impl Tracking {
                                 raw: &job.batch,
                                 axes: &worker_axes,
                             };
-                            let observation = PolicyObservation {
-                                sequence: job.sequence,
-                                reference: job.target.view(job.elapsed, job.remaining_slots),
-                                feedback: &feedback,
-                                body: job.body,
-                                adopted: &job.work.adopted,
-                                previous_action: (!job.work.previous_action.is_empty())
-                                    .then_some(job.work.previous_action.as_slice()),
-                                previous_targets_rad: &job.work.previous_targets,
-                                cutoff: job.cutoff,
-                                deadline: job.deadline,
-                            };
+                            let observation = job.header.observation(&job.work.inputs, &feedback);
                             match state.advance(observation, &mut job.work.state) {
                                 Ok(stage) => job.stage = stage,
                                 Err(_) => {
@@ -637,23 +654,7 @@ impl Tracking {
             .ok_or(io::ErrorKind::TimedOut)?;
         self.collect_ready();
         self.retire(current, end);
-        if let Some(slot) = self.free_slots.pop() {
-            let mut work = self
-                .free
-                .pop()
-                .ok_or_else(|| invalid("policy workspace exhausted"))?;
-            work.adopted.clear();
-            work.adopted.extend(self.adopted.iter().copied());
-            work.previous_action.clear();
-            work.previous_action
-                .extend_from_slice(&self.previous_action);
-            work.previous_targets.clear();
-            work.previous_targets
-                .extend_from_slice(&self.previous_targets);
-            work.state.fill(f64::NAN);
-            work.control.fill(StepControl::default());
-            work.positions.fill(f64::NAN);
-            work.actions.fill(f64::NAN);
+        if !self.free_slots.is_empty() {
             let last_slot = end
                 .checked_add(self.lookahead)
                 .ok_or_else(|| invalid("fragment time horizon overflows"))?;
@@ -663,21 +664,44 @@ impl Tracking {
                 .ok_or_else(|| invalid("policy snapshot expiration overflows"))?
                 .min(current.expires)
                 .min(last_slot);
-            self.send
-                .try_send(Job {
-                    slot,
+            let mut work = self
+                .free
+                .pop()
+                .ok_or_else(|| invalid("policy workspace exhausted"))?;
+            let slot = self.free_slots.pop().unwrap();
+            work.inputs.adopted.clear();
+            work.inputs.adopted.extend(self.adopted.iter().copied());
+            work.inputs.previous_action.clear();
+            work.inputs
+                .previous_action
+                .extend_from_slice(&self.previous_action);
+            work.inputs.previous_targets.clear();
+            work.inputs
+                .previous_targets
+                .extend_from_slice(&self.previous_targets);
+            work.state.fill(f64::NAN);
+            work.control.fill(StepControl::default());
+            work.positions.fill(f64::NAN);
+            work.actions.fill(f64::NAN);
+            if let Err(job) = self.send.try_send(Job {
+                slot,
+                stage: MotionStage::Actor,
+                batch: Arc::clone(batch),
+                header: JobHeader {
                     sequence: current.observation,
-                    stage: MotionStage::Actor,
                     target: Arc::clone(&current.target),
                     elapsed: current.elapsed,
                     remaining_slots: current.remaining_slots,
-                    batch: Arc::clone(batch),
                     body: feedback.body.as_ref().map(|frame| frame.sample),
                     cutoff,
                     deadline,
-                    work,
-                })
-                .map_err(|_| io::ErrorKind::WouldBlock)?;
+                },
+                work,
+            }) {
+                self.free.push(job.work);
+                self.free_slots.push(job.slot);
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
         }
         let prefix = SlotPrefix {
             predecessor: self.adopted.back().map(|slot| slot.transaction),

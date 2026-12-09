@@ -208,7 +208,7 @@ state. Use measured feedback to check the physical pose.
 
 In the Web Console, **Cancel** requests `CancelLocomotion(grant)` with a new Release number.
 In Native MuJoCo, Control fences the original writer, restores the world's
-initial stand pose and verifies the reset before confirming the cancellation
+initial pose and verifies the reset before confirming the cancellation
 receipt. Automatic protection and ordinary Release use stopped-feedback
 handback. See the [managed runtime contract](managed-runtime.md#manual-locomotion).
 

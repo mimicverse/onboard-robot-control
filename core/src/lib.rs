@@ -28,8 +28,8 @@ mod simulation_enabled;
 use simulation_enabled as simulation;
 #[cfg(feature = "simulation")]
 pub use simulation_enabled::{
-    BodyDynamics, CommitPoweredHandoff, PoweredHandoffPreparation, SimulationObservationCallbacks,
-    SimulationObservations,
+    BodyCancelReset, BodyDynamics, CommitPoweredHandoff, PoweredHandoffPreparation, ResetProgress,
+    SimulationObservationCallbacks, SimulationObservations,
 };
 mod stop_window;
 mod teaching_capture;
@@ -43,8 +43,7 @@ pub use binding::{
 use binding::{BoundJoint, SessionSource, invalid};
 pub use body::{BodyFeedback, TransitionInput, WalkAcceleration, WalkInput};
 pub use device::{
-    BodyCancelReset, BodyHandbackNotice, BodyStopRead, BodyStopTime, Device as ManagedHardware,
-    ResetProgress, read_host_stop,
+    BodyHandbackNotice, BodyStopRead, BodyStopTime, Device as ManagedHardware, read_host_stop,
 };
 pub use stop_window::BodyStopConfirmation;
 
@@ -53,7 +52,7 @@ use grant::GateState;
 use onboard_hardware_sdk::joint::Control as JointControl;
 use onboard_robot_control_sdk::{BootTime, ReleaseTarget, monotonic_ns};
 use record::{Record, RecordUse};
-use simulation::{DynamicsSlot, ObservationsSlot};
+use simulation::{CancelResetSlot, DynamicsSlot, ObservationsSlot};
 use std::{
     collections::BTreeMap,
     io,
@@ -76,7 +75,7 @@ pub struct Core<B: Device> {
     ordinary: Mutex<B>,
     stop_read: B::StopRead,
     body_handback: Option<Arc<BodyHandbackNotice>>,
-    body_cancel_reset: Option<BodyCancelReset<B::Revocation>>,
+    body_cancel_reset: CancelResetSlot<B::Revocation>,
     body_dynamics: DynamicsSlot<B>,
     simulation_observations: ObservationsSlot,
     revoke: B::Revocation,
@@ -90,7 +89,7 @@ pub struct Core<B: Device> {
 /// Optional projections and simulation dynamics supplied when opening a managed Body.
 pub struct BodyOptions<B: Device> {
     pub handback: Option<Arc<BodyHandbackNotice>>,
-    pub cancel_reset: Option<BodyCancelReset<B::Revocation>>,
+    pub(crate) cancel_reset: CancelResetSlot<B::Revocation>,
     pub(crate) dynamics: DynamicsSlot<B>,
     pub body_observations: bool,
 }
@@ -99,7 +98,7 @@ impl<B: Device> Default for BodyOptions<B> {
     fn default() -> Self {
         Self {
             handback: None,
-            cancel_reset: None,
+            cancel_reset: CancelResetSlot::none(),
             dynamics: DynamicsSlot::none(),
             body_observations: false,
         }
@@ -112,11 +111,6 @@ impl<B: Device> BodyOptions<B> {
         self
     }
 
-    pub fn with_cancel_reset(mut self, reset: BodyCancelReset<B::Revocation>) -> Self {
-        self.cancel_reset = Some(reset);
-        self
-    }
-
     pub fn with_body_observations(mut self, enabled: bool) -> Self {
         self.body_observations = enabled;
         self
@@ -126,7 +120,7 @@ impl<B: Device> BodyOptions<B> {
 struct DeviceProjections<B: Device> {
     stop_read: B::StopRead,
     body_handback: Option<Arc<BodyHandbackNotice>>,
-    body_cancel_reset: Option<BodyCancelReset<B::Revocation>>,
+    body_cancel_reset: CancelResetSlot<B::Revocation>,
     body_dynamics: DynamicsSlot<B>,
     body_observations: Option<observation::BodySource>,
     gimbal_attitude: Option<gimbal::GimbalAttitudeSource>,
@@ -194,9 +188,7 @@ impl<B: JointControl + Send + 'static> Core<B> {
         };
         let feed = Arc::new(observation::Feed::new(input.readers.get())?);
         let record = Record::open(record_path, Arc::clone(&feed), RecordUse::Observation)?;
-        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?
-            .trim()
-            .to_owned();
+        let boot = read_boot_id()?;
         let body = open_body()?;
         let joints = binding
             .config
@@ -210,7 +202,7 @@ impl<B: JointControl + Send + 'static> Core<B> {
             DeviceProjections {
                 stop_read: read_host_stop,
                 body_handback: None,
-                body_cancel_reset: None,
+                body_cancel_reset: CancelResetSlot::none(),
                 body_dynamics: DynamicsSlot::none(),
                 body_observations: None,
                 gimbal_attitude: None,
@@ -242,14 +234,12 @@ impl<B: JointControl + Send + 'static> Core<B> {
         open_body: impl FnOnce() -> io::Result<(B, BodyStopRead<B>)>,
         options: BodyOptions<B>,
     ) -> io::Result<Arc<Self>> {
-        if options.handback.is_some() && options.cancel_reset.is_some() {
+        if options.handback.is_some() && options.cancel_reset.is_configured() {
             return Err(invalid(
                 "Body cancellation requires a single device completion path",
             ));
         }
-        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?
-            .trim()
-            .to_owned();
+        let boot = read_boot_id()?;
         binding.validate_config()?;
         let DeviceBinding::Body(body_binding) = &binding.config.device else {
             return Err(invalid("body host requires a joint or body run binding"));
@@ -300,7 +290,7 @@ impl<B: Device> Core<B> {
             record_path,
             Arc::clone(&feed),
             RecordUse::Motion {
-                cancel_resets: projections.body_cancel_reset.is_some(),
+                cancel_resets: projections.body_cancel_reset.is_configured(),
             },
         )?;
         let unresolved = record.occupied()?;
@@ -401,7 +391,7 @@ impl<B: Device> Core<B> {
             .ok_or_else(|| invalid("deadline out of range"))
     }
 
-    fn instant_at(&self, timestamp: u64) -> Option<Instant> {
+    pub(crate) fn instant_at(&self, timestamp: u64) -> Option<Instant> {
         let (anchor, ns) = self.anchor;
         let delta = Duration::from_nanos(ns.abs_diff(timestamp));
         if timestamp >= ns {
@@ -431,4 +421,10 @@ impl<B: Device> Core<B> {
             ns,
         })
     }
+}
+
+pub(crate) fn read_boot_id() -> io::Result<String> {
+    Ok(std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?
+        .trim()
+        .to_owned())
 }

@@ -414,10 +414,8 @@ impl Plant {
                         indices,
                         positions,
                         actuation == ActuationPhase::Receiver,
-                        self.trace_targets.then_some((
-                            transaction.generation.get(),
-                            transaction.request.get(),
-                        )),
+                        self.trace_targets
+                            .then_some((transaction.generation.get(), transaction.request.get())),
                     ),
                 )
                 .map_err(io::Error::other)?;

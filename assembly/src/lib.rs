@@ -162,7 +162,7 @@ enum TerminalProfile {
         receiver_mode: String,
         duration: Duration,
         settling: SettlingLimits,
-        standing_joint_error_rad: f64,
+        bipedal_joint_error_rad: f64,
     },
 }
 
@@ -461,13 +461,13 @@ impl<'a> LocomotionMode<'a> {
             Some(TerminalProfile::ReceiverHandoff {
                 duration,
                 settling,
-                standing_joint_error_rad,
+                bipedal_joint_error_rad,
                 ..
             }) => policy.bind_receiver_handoff(
                 receiver,
                 *duration,
                 *settling,
-                *standing_joint_error_rad,
+                *bipedal_joint_error_rad,
             ),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

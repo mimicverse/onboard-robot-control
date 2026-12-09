@@ -701,7 +701,7 @@ impl LocomotionPolicy {
         receiver: &Self,
         duration: Duration,
         settling: SettlingLimits,
-        standing_joint_error_rad: f64,
+        bipedal_joint_error_rad: f64,
     ) -> io::Result<()> {
         let motion = self
             .motion
@@ -712,8 +712,8 @@ impl LocomotionPolicy {
         if self.terminal.is_some()
             || receiver.home_ramp.is_some()
             || duration.is_zero()
-            || !standing_joint_error_rad.is_finite()
-            || standing_joint_error_rad <= 0.0
+            || !bipedal_joint_error_rad.is_finite()
+            || bipedal_joint_error_rad <= 0.0
             || duration.checked_add(settling.readiness_timeout).is_none()
         {
             return Err(invalid(
@@ -738,7 +738,7 @@ impl LocomotionPolicy {
                 entry,
                 min_gravity_alignment: receiver.min_home_gravity_alignment.ok_or_else(missing)?,
                 settling,
-                standing_joint_error_rad,
+                bipedal_joint_error_rad,
                 blend: duration,
             },
         )));

@@ -91,6 +91,7 @@ fn failed_stop_is_joinable_after_commit_while_the_claim_is_still_held() {
         grant: owner.grant,
         device_generation: owner.device,
         handed_back: false,
+        world_reset_verified: false,
         evidence: "body still moving after torque-off".into(),
     };
     let claim = StopCheck::claim(&owner.stop_check).unwrap();

@@ -116,66 +116,65 @@ def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
     raise ValueError("Truncated protobuf varint")
 
 
+def _iter_proto_fields(data: bytes):
+    """Yield `(field_no, wire_type, payload_or_none)` pairs, stopping cleanly on truncation."""
+    pos = 0
+    end = len(data)
+    try:
+        while pos < end:
+            tag, pos = _read_varint(data, pos)
+            field_no = tag >> 3
+            wire_type = tag & 7
+            if wire_type == 0:
+                _, pos = _read_varint(data, pos)
+                yield field_no, wire_type, None
+            elif wire_type == 1:
+                if pos + 8 > end:
+                    break
+                pos += 8
+                yield field_no, wire_type, None
+            elif wire_type == 5:
+                if pos + 4 > end:
+                    break
+                pos += 4
+                yield field_no, wire_type, None
+            elif wire_type == 2:
+                length, pos = _read_varint(data, pos)
+                if pos + length > end:
+                    break
+                payload = data[pos : pos + length]
+                pos += length
+                yield field_no, wire_type, payload
+            else:
+                break
+    except ValueError:
+        return
+
+
 def _extract_onnx_metadata_strings(data: bytes) -> list[str]:
     """Extract top-level string fields and metadata_props from an ONNX ModelProto."""
     strings: list[str] = []
-    pos = 0
-    end = len(data)
-    while pos < end:
-        try:
-            tag, pos = _read_varint(data, pos)
-        except ValueError:
-            break
-        field_no = tag >> 3
-        wire_type = tag & 7
-        if wire_type == 0:
-            _, pos = _read_varint(data, pos)
-        elif wire_type == 1:
-            pos += 8
-        elif wire_type == 5:
-            pos += 4
-        elif wire_type == 2:
-            length, pos = _read_varint(data, pos)
-            payload = data[pos : pos + length]
-            pos += length
-            # ModelProto string fields: 2=producer_name, 3=producer_version,
-            # 4=domain, 6=doc_string; 14=metadata_props (key/value strings)
-            if field_no in (2, 3, 4, 6):
-                text = payload.decode("utf-8", errors="replace").strip()
-                if text:
-                    strings.append(text)
-            elif field_no == 14:
-                strings.extend(_extract_onnx_kv(payload))
-        else:
-            break
+    # ModelProto string fields: 2=producer_name, 3=producer_version,
+    # 4=domain, 6=doc_string; 14=metadata_props (key/value strings)
+    for field_no, wire_type, payload in _iter_proto_fields(data):
+        if wire_type != 2 or payload is None:
+            continue
+        if field_no in (2, 3, 4, 6):
+            text = payload.decode("utf-8", errors="replace").strip()
+            if text:
+                strings.append(text)
+        elif field_no == 14:
+            strings.extend(_extract_onnx_kv(payload))
     return strings
 
 
 def _extract_onnx_kv(data: bytes) -> list[str]:
     items: list[str] = []
-    pos = 0
-    end = len(data)
-    while pos < end:
-        try:
-            tag, pos = _read_varint(data, pos)
-        except ValueError:
-            break
-        wire_type = tag & 7
-        if wire_type == 2:
-            length, pos = _read_varint(data, pos)
-            payload = data[pos : pos + length]
-            pos += length
+    for _field_no, wire_type, payload in _iter_proto_fields(data):
+        if wire_type == 2 and payload is not None:
             text = payload.decode("utf-8", errors="replace").strip()
             if text:
                 items.append(text)
-        elif wire_type == 0:
-            _, pos = _read_varint(data, pos)
-        elif wire_type == 1:
-            pos += 8
-        elif wire_type == 5:
-            pos += 4
-        else:
-            break
     return items
 
 
@@ -205,7 +204,7 @@ class Scanner:
     def _check_parameters_json(self, location: str, data: bytes) -> None:
         try:
             obj = json.loads(data.decode("utf-8"))
-        except Exception as exc:
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             self._record(location, "parameters-json", f"Invalid JSON: {exc}")
             return
         if not isinstance(obj, dict):
@@ -222,13 +221,21 @@ class Scanner:
             self._record(location, "parameters-json-model", f"Unexpected model={obj.get('model')!r}")
 
     def _check_requirements(self, location: str, text: str) -> None:
+        in_continuation = False
         for lineno, raw in enumerate(text.splitlines(), 1):
             line = raw.strip()
-            if not line or line.startswith("#"):
+            continues = line.endswith("\\")
+            body = line[:-1].strip() if continues else line
+            if not body or body.startswith("#"):
+                in_continuation = continues
                 continue
-            pkg = re.split(r"[=<>!~\s\[]", line, maxsplit=1)[0].lower()
+            if in_continuation or body.startswith(("--", "-")):
+                in_continuation = continues
+                continue
+            pkg = re.split(r"[=<>!~\s\[]", body, maxsplit=1)[0].lower()
             if pkg not in ALLOWED_SIM_WHEELS:
                 self._record(f"{location}:{lineno}", "sim-wheel-allowlist", f"Unapproved wheel {pkg!r}")
+            in_continuation = continues
 
     def _check_stl(self, location: str, data: bytes) -> None:
         if len(data) < 84:
@@ -244,7 +251,7 @@ class Scanner:
             return
         try:
             code = marshal.loads(data[16:])
-        except Exception:
+        except (ValueError, EOFError, TypeError):
             # Bytecode from a different Python minor version: fall back to printable ASCII scan.
             self._scan_text(f"{location} (strings)", _extract_printable_strings(data))
             return
@@ -308,7 +315,8 @@ class Scanner:
                 extracted = archive.extractfile(member)
                 if extracted is None:
                     continue
-                self.scan_bytes(member_loc, extracted.read())
+                with extracted:
+                    self.scan_bytes(member_loc, extracted.read())
 
     def _scan_zip_bytes(self, location: str, data: bytes) -> None:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
@@ -336,7 +344,11 @@ class Scanner:
             if rel == SELF_RELATIVE or any(part in SKIP_DIRS for part in rel.parts):
                 continue
             full = repo / rel
-            if not full.is_file() or full.is_symlink():
+            if full.is_symlink():
+                self._scan_name(rel.as_posix())
+                self._scan_name(os.readlink(full))
+                continue
+            if not full.is_file():
                 continue
             self.scan_bytes(rel.as_posix(), full.read_bytes())
 
@@ -346,7 +358,11 @@ class Scanner:
             self.scan_bytes(target.name, target.read_bytes())
             return
         for entry in sorted(target.rglob("*")):
-            if not entry.is_file() or entry.is_symlink():
+            if entry.is_symlink():
+                self._scan_name(entry.relative_to(target).as_posix())
+                self._scan_name(os.readlink(entry))
+                continue
+            if not entry.is_file():
                 continue
             rel = entry.relative_to(target).as_posix()
             # Skip third-party CPython stdlib and verified upstream MuJoCo/NumPy wheels

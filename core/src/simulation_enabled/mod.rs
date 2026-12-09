@@ -4,6 +4,10 @@
 //! Compile-time simulation boundary for `onboard-robot-control-core` when
 //! built with the `simulation` feature enabled.
 
+mod cancel;
+pub use cancel::{BodyCancelReset, ResetProgress};
+pub(crate) use cancel::{CancelResetSlot, ResettingSlot};
+
 use crate::{
     BodyStopConfirmation, Core, SessionSource,
     binding::invalid,
@@ -320,6 +324,7 @@ impl Record {
                 grant,
                 device_generation: Some(generation),
                 handed_back: true,
+                world_reset_verified: false,
                 evidence: format!(
                     "Operator simulation reset verified the requested pose (record {id})"
                 ),
@@ -544,7 +549,10 @@ impl<B: Device> Core<B> {
                             match core.ordinary.try_lock() {
                                 Ok(device) => break device,
                                 Err(TryLockError::WouldBlock) => {
-                                    std::thread::sleep(Duration::from_millis(1))
+                                    std::thread::sleep(
+                                        Duration::from_millis(1)
+                                            .min(end.saturating_duration_since(Instant::now())),
+                                    );
                                 }
                                 Err(TryLockError::Poisoned(_)) => {
                                     return Err(io::Error::other("Body device lock failed"));
@@ -631,7 +639,7 @@ impl<B: Device> Core<B> {
         let dynamics = self
             .body_dynamics
             .as_ref()
-            .ok_or_else(|| invalid("powered handoff requires Native MuJoCo"))?;
+            .ok_or_else(|| invalid("powered handoff requires a simulation dynamics backend"))?;
         loop {
             Connection::require_open(connection)?;
             {
@@ -654,7 +662,9 @@ impl<B: Device> Core<B> {
             if self.powered_source_ready(dynamics, predecessor.device_generation)? {
                 return Ok(());
             }
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::sleep(
+                Duration::from_millis(2).min(end.saturating_duration_since(Instant::now())),
+            );
         }
     }
 
@@ -664,8 +674,10 @@ impl<B: Device> Core<B> {
         predecessor: api::LocomotionPredecessor,
         end: Instant,
     ) -> io::Result<Owner> {
-        if !self.body_dynamics.is_some() {
-            return Err(invalid("powered handoff requires Native MuJoCo"));
+        if self.body_dynamics.0.is_none() {
+            return Err(invalid(
+                "powered handoff requires a simulation dynamics backend",
+            ));
         }
         let mut gate = self.gate.lock().unwrap();
         let Gate::Open(old) = &gate.phase else {

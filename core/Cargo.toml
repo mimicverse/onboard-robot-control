@@ -15,7 +15,7 @@ simulation = []
 
 [dependencies]
 libc = "0.2"
-onboard-robot-control-sdk = { path = "../sdk", version = "=0.1.0" }
+onboard-robot-control-sdk = { path = "../sdk", version = "=0.2.0" }
 onboard-hardware-sdk.workspace = true
 rusqlite = { version = "0.38", features = ["bundled"] }
 rustix = { workspace = true, features = ["net"] }

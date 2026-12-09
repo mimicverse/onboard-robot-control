@@ -11,7 +11,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-onboard-robot-control-sdk = { path = "../sdk", version = "=0.1.0" }
+onboard-robot-control-sdk = { path = "../sdk", version = "=0.2.0" }
 serde_json.workspace = true
 
 [lints]

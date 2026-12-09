@@ -12,10 +12,11 @@ use onboard_hardware_sdk::{
 use onboard_robot_control_core::{
     BodyBinding, BodyFeedback, BodyHandbackNotice, BodyMode, BodyScope, BodyStopConfirmation,
     BodyStopTime, Core, DeviceBinding, JointRange, MissingCandidate, Mode, ModeScope,
-    ObservationPermit, PolicyMode, PrefixEvidence, ReferenceInput, ResetProgress, RunBinding,
-    RunConfig, Source, SourceRole, TrackingMode, TransitionInput, WalkAcceleration, WalkInput,
-    read_host_stop,
+    ObservationPermit, PolicyMode, PrefixEvidence, ReferenceInput, RunBinding, RunConfig, Source,
+    SourceRole, TrackingMode, TransitionInput, WalkAcceleration, WalkInput, read_host_stop,
 };
+#[cfg(feature = "simulation")]
+use onboard_robot_control_core::{BodyCancelReset, ResetProgress};
 use onboard_robot_control_sdk::{
     BodyObservation, BodyVelocity, BootTime, Client, Command, ControlPolicy, ExecutionBinding,
     FragmentOutput, JointFeedback, ManagedState, Management, MotionEnd, Observation, Operation,
@@ -134,7 +135,9 @@ struct State {
     torque: bool,
     enables: usize,
     revokes: usize,
+    #[cfg(feature = "simulation")]
     reset_generation: Option<u64>,
+    #[cfg(feature = "simulation")]
     resets: usize,
     retired: usize,
     last_write_ns: u64,
@@ -150,6 +153,7 @@ enum PauseAt {
     InFlight,
     Adopted,
     BeforeRevoke,
+    #[cfg(feature = "simulation")]
     Reset,
 }
 
@@ -177,6 +181,7 @@ struct DeviceState {
     displaced: Arc<AtomicBool>,
     faulted: Arc<AtomicBool>,
     moving_after_stop: Arc<AtomicBool>,
+    #[cfg(feature = "simulation")]
     fail_reset: Arc<AtomicBool>,
     fail_stop_read: Arc<AtomicBool>,
     cancel_settlement_max_wait: Option<Duration>,
@@ -197,6 +202,7 @@ impl fmt::Display for InitialCycleError {
 impl std::error::Error for InitialCycleError {}
 
 impl DeviceState {
+    #[cfg(feature = "simulation")]
     fn reset_cancel(
         &self,
         generation: u64,
@@ -593,14 +599,32 @@ fn open(
     state: DeviceState,
     notice: Option<Arc<BodyHandbackNotice>>,
 ) -> (Arc<Core<Body>>, Arc<BodyFeedback>) {
-    open_fixture(path, state, notice, None)
+    let mut options =
+        onboard_robot_control_core::BodyOptions::default().with_body_observations(true);
+    options.handback = notice;
+    open_with_options(path, state, options)
 }
 
+#[cfg(feature = "simulation")]
 fn open_fixture(
     path: &Path,
     state: DeviceState,
     notice: Option<Arc<BodyHandbackNotice>>,
-    reset: Option<onboard_robot_control_core::BodyCancelReset<DeviceState>>,
+    reset: Option<BodyCancelReset<DeviceState>>,
+) -> (Arc<Core<Body>>, Arc<BodyFeedback>) {
+    let mut options =
+        onboard_robot_control_core::BodyOptions::default().with_body_observations(true);
+    options.handback = notice;
+    if let Some(reset) = reset {
+        options = options.with_cancel_reset(reset);
+    }
+    open_with_options(path, state, options)
+}
+
+fn open_with_options(
+    path: &Path,
+    state: DeviceState,
+    options: onboard_robot_control_core::BodyOptions<Body>,
 ) -> (Arc<Core<Body>>, Arc<BodyFeedback>) {
     let body = Arc::new(BodyFeedback::new(0.01).unwrap());
     let layout = layout();
@@ -742,10 +766,6 @@ fn open_fixture(
             fixture_stop_read as onboard_robot_control_core::BodyStopRead<Body>,
         ))
     };
-    let mut options =
-        onboard_robot_control_core::BodyOptions::default().with_body_observations(true);
-    options.handback = notice;
-    options.cancel_reset = reset;
     let core = Core::open_body(binding, path, open, options).unwrap();
     (core, body)
 }
@@ -2328,6 +2348,7 @@ fn failed_stop_feedback_is_saved_on_each_original_release() {
                 grant,
                 device_generation: Some(generation),
                 handed_back: false,
+                world_reset_verified: false,
                 evidence: evidence.into(),
             }
         );
@@ -2374,6 +2395,7 @@ fn failed_stop_feedback_is_saved_on_each_original_release() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(feature = "simulation")]
 #[test]
 fn simulation_cancel_uses_verified_reset_after_an_ordinary_release() {
     let root = std::env::temp_dir().join(format!("rc-simulation-reset-{}", std::process::id()));
@@ -2494,8 +2516,8 @@ fn simulation_cancel_uses_verified_reset_after_an_ordinary_release() {
         );
         drop(db);
         assert!(
-            matches!(&finished, Outcome::Closed { handed_back: true, device_generation: Some(device), evidence, .. }
-            if *device == generation && evidence.contains("initial stand pose verified"))
+            matches!(&finished, Outcome::Closed { handed_back: true, world_reset_verified: true, device_generation: Some(device), evidence, .. }
+            if *device == generation && evidence.contains("initial pose verified"))
         );
         assert_eq!(query(&mut reader, OperationKind::Release, 2), ordinary);
         assert_eq!(call(&mut reader, cancel(4)), finished);
@@ -2538,6 +2560,7 @@ fn simulation_cancel_uses_verified_reset_after_an_ordinary_release() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(feature = "simulation")]
 #[test]
 fn interrupted_submit_preserves_the_first_scheduler_close_and_device_original() {
     let root = std::env::temp_dir().join(format!("rc-interrupted-close-{}", std::process::id()));
@@ -2656,6 +2679,7 @@ fn interrupted_submit_preserves_the_first_scheduler_close_and_device_original() 
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(feature = "simulation")]
 #[test]
 fn active_simulation_cancel_fences_without_sampling_and_preserves_reset_failure() {
     let root =
@@ -2723,6 +2747,7 @@ fn active_simulation_cancel_fences_without_sampling_and_preserves_reset_failure(
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(feature = "simulation")]
 #[test]
 fn an_unverified_reset_of_a_released_simulation_can_be_recovered_or_drained() {
     let root = std::env::temp_dir().join(format!("rc-unverified-reset-{}", std::process::id()));
@@ -2827,6 +2852,7 @@ fn an_unverified_reset_of_a_released_simulation_can_be_recovered_or_drained() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(feature = "simulation")]
 #[test]
 fn expired_simulation_cancel_keeps_the_original_fence_and_cannot_reset_a_retired_run() {
     let root = std::env::temp_dir().join(format!(
@@ -2923,6 +2949,7 @@ fn expired_simulation_cancel_keeps_the_original_fence_and_cannot_reset_a_retired
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(feature = "simulation")]
 #[test]
 fn first_release_recovers_an_automatically_fenced_simulation_grant() {
     let root = std::env::temp_dir().join(format!("rc-original-stop-{}", std::process::id()));
@@ -3005,6 +3032,7 @@ fn first_release_recovers_an_automatically_fenced_simulation_grant() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(feature = "simulation")]
 #[test]
 fn simulation_cancel_preserves_an_ordinary_stop_waiting_for_its_ledger_write() {
     let root =
@@ -3021,6 +3049,7 @@ fn simulation_cancel_preserves_an_ordinary_stop_waiting_for_its_ledger_write() {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg(feature = "simulation")]
 enum CancelRace {
     Busy,
     Rejected,
@@ -3028,6 +3057,7 @@ enum CancelRace {
     Expired,
 }
 
+#[cfg(feature = "simulation")]
 fn ordinary_stop_and_cancel_race(path: &Path, case: CancelRace) {
     let reject_commit = case == CancelRace::Rejected;
     let state = DeviceState::default();
@@ -3183,6 +3213,7 @@ fn ordinary_stop_and_cancel_race(path: &Path, case: CancelRace) {
     reader_worker.join().unwrap().unwrap();
 }
 
+#[cfg(feature = "simulation")]
 #[test]
 fn simulation_release_commit_remains_in_drain_after_a_joined_handback() {
     let root =
@@ -3254,6 +3285,7 @@ fn simulation_release_commit_remains_in_drain_after_a_joined_handback() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(feature = "simulation")]
 #[test]
 fn fenced_simulation_release_requires_a_new_in_range_window() {
     fn outside(batch: &mut joint::Batch) {
@@ -3324,7 +3356,7 @@ fn fenced_simulation_release_requires_a_new_in_range_window() {
         });
         assert!(
             matches!(&outcome, Outcome::Closed {
-            grant: original, device_generation: Some(device), handed_back, evidence
+            grant: original, device_generation: Some(device), handed_back, evidence, ..
         } if *original == grant && *device == generation && *handed_back == after.is_none() && evidence.contains(expected)),
             "{outcome:?}"
         );
@@ -3342,6 +3374,7 @@ fn fenced_simulation_release_requires_a_new_in_range_window() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(feature = "simulation")]
 #[test]
 fn numbered_stop_recovery_waits_online_for_later_stopped_feedback() {
     let root = std::env::temp_dir().join(format!("rc-online-cancel-{}", std::process::id()));

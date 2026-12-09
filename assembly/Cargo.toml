@@ -12,9 +12,9 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-onboard-robot-control-locomotion = { path = "../locomotion", version = "=0.1.0" }
-onboard-robot-control-runtime = { path = "../runtime", version = "=0.1.0" }
-onboard-robot-control-sdk = { path = "../sdk", version = "=0.1.0" }
+onboard-robot-control-locomotion = { path = "../locomotion", version = "=0.2.0" }
+onboard-robot-control-runtime = { path = "../runtime", version = "=0.2.0" }
+onboard-robot-control-sdk = { path = "../sdk", version = "=0.2.0" }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "=0.10.9"
