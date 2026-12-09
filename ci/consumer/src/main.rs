@@ -119,6 +119,7 @@ fn build_binding(uid: u32, joint: &str, id: u8, limit: f64, gain: f64) -> RunBin
                 max_sample_span: Duration::from_millis(5),
                 adoption_margin: Duration::from_millis(4),
                 stopped_velocity_rad_per_s: 0.05,
+                feedback_limit_margin_rad: 0.0,
                 stop_confirmation: BodyStopConfirmation {
                     minimum_duration: Duration::from_millis(20),
                     max_sample_gap: Duration::from_millis(10),

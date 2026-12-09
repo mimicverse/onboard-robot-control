@@ -364,6 +364,9 @@ pub struct BodyBinding {
     pub max_sample_span: Duration,
     pub adoption_margin: Duration,
     pub stopped_velocity_rad_per_s: f64,
+    /// Non-negative compliance margin beyond commanded joint limits accepted in measured feedback.
+    /// Commanded targets always remain strictly within each joint's `[min_rad, max_rad]`.
+    pub feedback_limit_margin_rad: f64,
     pub stop_confirmation: BodyStopConfirmation,
 }
 
@@ -683,6 +686,13 @@ impl RunBinding {
 }
 
 impl BodyBinding {
+    /// Upper bound on configured measured-feedback compliance margin beyond joint limits.
+    pub const MAX_FEEDBACK_LIMIT_MARGIN_RAD: f64 = 0.05;
+
+    pub fn valid_feedback_limit_margin(margin_rad: f64) -> bool {
+        margin_rad.is_finite() && (0.0..=Self::MAX_FEEDBACK_LIMIT_MARGIN_RAD).contains(&margin_rad)
+    }
+
     fn configured(&self) -> bool {
         let ids: BTreeSet<_> = self.joints.values().map(|joint| joint.device_id).collect();
         !self.joints.is_empty()
@@ -693,6 +703,7 @@ impl BodyBinding {
             && !self.adoption_margin.is_zero()
             && self.stopped_velocity_rad_per_s.is_finite()
             && self.stopped_velocity_rad_per_s >= 0.0
+            && Self::valid_feedback_limit_margin(self.feedback_limit_margin_rad)
     }
 
     fn mode_configured<Policy>(
@@ -869,11 +880,26 @@ impl BodyBinding {
                     "Body stop feedback for {name}: joint alarm is active"
                 )));
             }
-            if !(r.min_rad..=r.max_rad).contains(&position) {
-                let error = reject(format_args!(
-                    "Body stop feedback for {name}: position {position} rad is outside binding [{}, {}] rad",
-                    r.min_rad, r.max_rad,
-                ));
+            let (min_rad, max_rad) = if self.feedback_limit_margin_rad > 0.0 {
+                (
+                    r.min_rad - self.feedback_limit_margin_rad,
+                    r.max_rad + self.feedback_limit_margin_rad,
+                )
+            } else {
+                (r.min_rad, r.max_rad)
+            };
+            if !(min_rad..=max_rad).contains(&position) {
+                let error = if self.feedback_limit_margin_rad > 0.0 {
+                    reject(format_args!(
+                        "Body stop feedback for {name}: position {position} rad is outside binding [{}, {}] rad (+/- {} rad feedback margin)",
+                        r.min_rad, r.max_rad, self.feedback_limit_margin_rad,
+                    ))
+                } else {
+                    reject(format_args!(
+                        "Body stop feedback for {name}: position {position} rad is outside binding [{}, {}] rad",
+                        r.min_rad, r.max_rad,
+                    ))
+                };
                 if requirement != FeedbackRequirement::RecoveringSimulationStop {
                     return Err(error);
                 }

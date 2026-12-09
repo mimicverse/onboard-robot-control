@@ -171,6 +171,7 @@ impl<B: JointControl + Send + 'static> Core<B> {
                     locomotion_session: false,
                     adoption_margin: Duration::ZERO,
                     stopped_velocity_rad_per_s: 0.0,
+                    feedback_limit_margin_rad: 0.0,
                     stop_confirmation: BodyStopConfirmation {
                         minimum_duration: Duration::ZERO,
                         max_sample_gap: Duration::ZERO,

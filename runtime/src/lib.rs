@@ -181,6 +181,10 @@ enum QualifiedBody<Policy, Setup> {
     Observation(BodyObservationBinding),
 }
 
+fn is_zero_f64(value: &f64) -> bool {
+    *value == 0.0
+}
+
 /// Portable timing and feedback conditions for the selected Body mode.
 #[derive(Serialize)]
 pub struct BodyProtection {
@@ -192,6 +196,8 @@ pub struct BodyProtection {
     max_sample_span: Duration,
     adoption_margin: Duration,
     stopped_velocity_rad_per_s: f64,
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    feedback_limit_margin_rad: f64,
     stop_confirmation: BodyStopConfirmation,
     synchronized_feedback: bool,
     startup_timeout: Duration,

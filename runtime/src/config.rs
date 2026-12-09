@@ -168,6 +168,8 @@ pub(super) struct BodyDevice<Setup> {
     max_sample_span: Duration,
     adoption_margin: Duration,
     stopped_velocity_rad_per_s: f64,
+    #[serde(default)]
+    feedback_limit_margin_rad: f64,
     stop_confirmation: BodyStopConfirmation,
     policy_setup: Option<Setup>,
 }
@@ -508,6 +510,10 @@ impl<Input, Policy, Setup> Config<Input, Control<BodyModeInput<Policy>, BodyDevi
             self.control.protection_budget,
             self.control.device.max_sample_span,
         )?;
+        if !BodyBinding::valid_feedback_limit_margin(self.control.device.feedback_limit_margin_rad)
+        {
+            return Err(invalid("invalid feedback_limit_margin_rad"));
+        }
         let mut modes = self.control.modes;
         let mut matching = modes
             .iter()
@@ -565,6 +571,7 @@ impl<Input, Policy, Setup> Config<Input, Control<BodyModeInput<Policy>, BodyDevi
                 max_sample_span: self.control.device.max_sample_span,
                 adoption_margin: self.control.device.adoption_margin,
                 stopped_velocity_rad_per_s: self.control.device.stopped_velocity_rad_per_s,
+                feedback_limit_margin_rad: self.control.device.feedback_limit_margin_rad,
                 stop_confirmation: self.control.device.stop_confirmation,
                 synchronized_feedback: selected.synchronized_feedback,
                 startup_timeout: tracking.startup_timeout,
@@ -720,6 +727,7 @@ impl<Policy, Setup> Control<BodyModeInput<Policy>, BodyDevice<Setup>> {
                         max_sample_span: feedback.max_sample_span,
                         adoption_margin: feedback.adoption_margin,
                         stopped_velocity_rad_per_s: feedback.stopped_velocity_rad_per_s,
+                        feedback_limit_margin_rad: feedback.feedback_limit_margin_rad,
                         stop_confirmation: feedback.stop_confirmation,
                     }),
                     modes,
@@ -977,6 +985,7 @@ mod tests {
                 max_sample_span: Duration::from_millis(5),
                 adoption_margin: Duration::from_millis(5),
                 stopped_velocity_rad_per_s: 0.05,
+                feedback_limit_margin_rad: 0.0,
                 stop_confirmation: BodyStopConfirmation {
                     minimum_duration: Duration::from_millis(10),
                     max_sample_gap: Duration::from_millis(20),
@@ -1097,5 +1106,45 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn feedback_limit_margin_validation_enforces_bounds() {
+        for invalid_margin in [-0.001, 0.051, f64::NAN, f64::INFINITY] {
+            let mut control =
+                sample_control(vec![source(1000, "skill", Role::SkillRuntime, "walk")]);
+            control.device.feedback_limit_margin_rad = invalid_margin;
+            assert!(
+                control
+                    .qualify_body(
+                        joints(),
+                        |()| (ReferenceKind::Positions, false),
+                        &[],
+                        false,
+                        false
+                    )
+                    .is_err(),
+                "margin {invalid_margin:?} should be rejected"
+            );
+        }
+
+        let mut control = sample_control(vec![source(1000, "skill", Role::SkillRuntime, "walk")]);
+        control.device.feedback_limit_margin_rad = 0.02;
+        let qualified = control
+            .qualify_body(
+                joints(),
+                |()| (ReferenceKind::Positions, false),
+                &[],
+                false,
+                false,
+            )
+            .expect("valid feedback_limit_margin_rad should qualify");
+        let binding = qualified
+            .bind(|_, _| Ok(|_: &str, ()| unreachable!("no tracking modes")))
+            .expect("binding should succeed");
+        let DeviceBinding::Body(body) = &binding.config.device else {
+            panic!("expected body binding");
+        };
+        assert_eq!(body.feedback_limit_margin_rad, 0.02);
     }
 }

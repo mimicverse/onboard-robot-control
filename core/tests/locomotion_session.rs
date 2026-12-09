@@ -181,6 +181,7 @@ struct DeviceState {
     displaced: Arc<AtomicBool>,
     faulted: Arc<AtomicBool>,
     moving_after_stop: Arc<AtomicBool>,
+    feedback_limit_margin_rad: f64,
     #[cfg(feature = "simulation")]
     fail_reset: Arc<AtomicBool>,
     fail_stop_read: Arc<AtomicBool>,
@@ -725,6 +726,7 @@ fn open_with_options(
             max_sample_span: Duration::from_millis(5),
             adoption_margin: ADOPTION_MARGIN,
             stopped_velocity_rad_per_s: 0.05,
+            feedback_limit_margin_rad: state.feedback_limit_margin_rad,
             stop_confirmation: BodyStopConfirmation {
                 minimum_duration: Duration::from_millis(3),
                 max_sample_gap: Duration::from_millis(90),
@@ -3845,5 +3847,169 @@ fn body_notice_requires_durable_confirmation_of_the_original_generation() {
     core.drain().unwrap();
     core.join_workers().unwrap();
     drop(core);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn feedback_limit_margin_allows_bounded_compliance_without_widening_commands() {
+    fn compliant_overshoot(batch: &mut joint::Batch) {
+        batch.samples[0].1.as_mut().unwrap().position_rad = Some(-1.005);
+    }
+    fn excessive_overshoot(batch: &mut joint::Batch) {
+        batch.samples[0].1.as_mut().unwrap().position_rad = Some(-1.025);
+    }
+
+    let root = std::env::temp_dir().join(format!("rc-feedback-margin-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+
+    // 1. Margin accepts compliant feedback overshoot (-1.005 rad within [-1, 1] +/- 0.02 rad)
+    //    while still rejecting commanded targets outside [-1, 1].
+    let state = DeviceState {
+        feedback_limit_margin_rad: 0.02,
+        ..DeviceState::default()
+    };
+    let (core, _) = open(&root.join("within.sqlite"), state.clone(), None);
+    let (mut peer, worker) = session(&core);
+    let until = BootTime::after(Duration::from_secs(2)).unwrap();
+    let Outcome::Granted { grant, .. } = call(
+        &mut peer,
+        Request::Acquire {
+            number: 1,
+            binding: "fixture".into(),
+            mode: SETTLEMENT.into(),
+            resources: resources(),
+            until: until.clone(),
+        },
+    ) else {
+        panic!("expected discrete grant");
+    };
+    assert!(matches!(
+        call(&mut peer, manual_enable(grant, 1)),
+        Outcome::Submitted { .. }
+    ));
+    let in_range = call(
+        &mut peer,
+        Request::Submit {
+            number: 2,
+            grant,
+            command: Command::Positions(vec![
+                onboard_robot_control_sdk::JointPosition {
+                    joint: "joint-1".into(),
+                    position_rad: -0.5,
+                },
+                onboard_robot_control_sdk::JointPosition {
+                    joint: "joint-2".into(),
+                    position_rad: 0.0,
+                },
+            ]),
+            until: until.clone(),
+        },
+    );
+    assert!(
+        matches!(in_range, Outcome::Submitted { .. }),
+        "in-range command should succeed, got {in_range:?}"
+    );
+    let out_of_range_command = call(
+        &mut peer,
+        Request::Submit {
+            number: 3,
+            grant,
+            command: Command::Positions(vec![
+                onboard_robot_control_sdk::JointPosition {
+                    joint: "joint-1".into(),
+                    position_rad: -1.005,
+                },
+                onboard_robot_control_sdk::JointPosition {
+                    joint: "joint-2".into(),
+                    position_rad: 0.0,
+                },
+            ]),
+            until,
+        },
+    );
+    assert!(
+        matches!(&out_of_range_command, Outcome::Denied(reason) if reason.contains("out-of-range")),
+        "commanded target outside [-1, 1] must stay denied, got {out_of_range_command:?}"
+    );
+    *state.stop_feedback.lock().unwrap() = Some(compliant_overshoot);
+    let released = call(
+        &mut peer,
+        Request::Release {
+            number: 4,
+            target: ReleaseTarget::Grant(grant),
+        },
+    );
+    assert!(
+        matches!(
+            released,
+            Outcome::Closed {
+                handed_back: true,
+                ..
+            }
+        ),
+        "compliant stop feedback within margin should hand back cleanly, got {released:?}"
+    );
+    drop(peer);
+    worker.join().unwrap().unwrap();
+    core.drain().unwrap();
+    core.join_workers().unwrap();
+    drop(core);
+
+    // 2. Overshoot beyond the configured margin (-1.025 rad > 0.02 margin) is still rejected.
+    let state = DeviceState {
+        feedback_limit_margin_rad: 0.02,
+        ..DeviceState::default()
+    };
+    let (core, _) = open(&root.join("beyond.sqlite"), state.clone(), None);
+    let (mut peer, worker) = session(&core);
+    let (grant, _) = acquire_manual(&mut peer);
+    assert!(matches!(
+        call(&mut peer, manual_enable(grant, 1)),
+        Outcome::Submitted { .. }
+    ));
+    *state.stop_feedback.lock().unwrap() = Some(excessive_overshoot);
+    let rejected = call(
+        &mut peer,
+        Request::Release {
+            number: 2,
+            target: ReleaseTarget::Grant(grant),
+        },
+    );
+    assert!(
+        matches!(
+            &rejected,
+            Outcome::Closed { handed_back: false, evidence, .. }
+                if evidence.contains("outside binding [-1, 1] rad (+/- 0.02 rad feedback margin)")
+        ),
+        "feedback past configured margin must fail handback, got {rejected:?}"
+    );
+    assert_eq!(core.managed_state(), ManagedState::NeedsSettlement);
+    *state.stop_feedback.lock().unwrap() = Some(compliant_overshoot);
+    let recovered = call(
+        &mut peer,
+        Request::Release {
+            number: 3,
+            target: ReleaseTarget::CancelLocomotion(grant),
+        },
+    );
+    assert!(
+        matches!(
+            recovered,
+            Outcome::Closed {
+                handed_back: true,
+                ..
+            }
+        ),
+        "returning within margin should settle cleanly, got {recovered:?}"
+    );
+    drop(peer);
+    worker.join().unwrap().unwrap();
+    core.drain().unwrap();
+    core.join_workers().unwrap();
+    drop(core);
+
     std::fs::remove_dir_all(root).unwrap();
 }
