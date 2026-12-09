@@ -87,7 +87,8 @@ def sdk_pin(archive: Path, workspace: bool = False) -> tuple[str, dict[str, str]
         manifest_entry = package.extractfile(f"{prefix}/Cargo.toml")
         if manifest_entry is None:
             raise ValueError(f"Missing Cargo.toml in SDK archive: {archive}")
-        manifest = tomllib.loads(manifest_entry.read().decode())["package"]
+        with manifest_entry:
+            manifest = tomllib.loads(manifest_entry.read().decode())["package"]
         if manifest["name"] == "onboard-hardware-sdk" and not workspace:
             if archive.name != f'{manifest["name"]}-{manifest["version"]}.crate':
                 raise ValueError("Hardware SDK filename differs from its manifest")
@@ -95,7 +96,8 @@ def sdk_pin(archive: Path, workspace: bool = False) -> tuple[str, dict[str, str]
         vcs_entry = package.extractfile(f"{prefix}/.cargo_vcs_info.json")
         if vcs_entry is None:
             raise ValueError(f"Missing VCS metadata in SDK archive: {archive}")
-        vcs = json.load(vcs_entry)
+        with vcs_entry:
+            vcs = json.load(vcs_entry)
         if vcs["git"].get("dirty"):
             raise ValueError(f"SDK was built from a dirty checkout: {archive}")
         if workspace:
@@ -110,8 +112,11 @@ def sdk_pin(archive: Path, workspace: bool = False) -> tuple[str, dict[str, str]
             expected["LICENSE"] = ROOT / "LICENSE"
             for name, local in expected.items():
                 extracted = package.extractfile(members[name]) if name in members else None
-                if extracted is None or extracted.read() != local.read_bytes():
+                if extracted is None:
                     raise ValueError(f"Published Control SDK differs from workspace: {name}")
+                with extracted:
+                    if extracted.read() != local.read_bytes():
+                        raise ValueError(f"Published Control SDK differs from workspace: {name}")
             if any(name.startswith(("src/", "tests/")) and name not in expected for name in members):
                 raise ValueError("Published Control SDK contains additional source files")
     return manifest["name"], {
@@ -278,6 +283,8 @@ def _stage_runtime_and_wheels(
     subprocess.run(
         [
             args.python,
+            "-I",
+            "-B",
             "-m",
             "pip",
             "--isolated",
@@ -367,6 +374,8 @@ def _write_provenance(
 
 
 def build(args: argparse.Namespace) -> None:
+    if args.destination.exists() or args.destination.is_symlink():
+        raise ValueError(f"Simulation Control destination already exists: {args.destination}")
     identity = checkout()
     python_info = _verify_python_host(args.python)
     archives = output("ci/prepare.sh").splitlines()
@@ -388,7 +397,7 @@ def build(args: argparse.Namespace) -> None:
         abi = _verify_elf(binary)
         runtime_files = _stage_runtime_and_wheels(staged, args, env)
         _write_provenance(staged, binary, identity, python_info, pins, runtime_files, graph, abi)
-        if checkout() != identity or args.destination.exists():
+        if checkout() != identity or args.destination.exists() or args.destination.is_symlink():
             raise ValueError("Source or destination changed while staging Simulation Control")
         staged.rename(args.destination)
 

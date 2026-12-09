@@ -109,6 +109,7 @@ pub enum BodyPrepareContext<'a, Policy> {
     Motion {
         binding: &'a str,
         stop_confirmation: BodyStopConfirmation,
+        feedback_limit_margin_rad: f64,
         policies: Vec<BodyTrackingPolicy<&'a Policy>>,
         standby: Option<BodyStandbyTiming>,
     },
@@ -192,6 +193,7 @@ pub struct BodyProtection {
     max_sample_span: Duration,
     adoption_margin: Duration,
     stopped_velocity_rad_per_s: f64,
+    feedback_limit_margin_rad: f64,
     stop_confirmation: BodyStopConfirmation,
     synchronized_feedback: bool,
     startup_timeout: Duration,
@@ -428,6 +430,7 @@ impl<'a> RuntimeHost<'a> {
                 let context = BodyPrepareContext::Motion {
                     binding: &control.identity,
                     stop_confirmation: stop,
+                    feedback_limit_margin_rad: control.feedback_limit_margin_rad(),
                     policies: control.tracking_policies(),
                     standby,
                 };
@@ -1053,10 +1056,14 @@ where
         for permit in observation_permits.values() {
             core.revoke_observation(permit);
         }
-        if let Some(sampler) = sampler {
-            sampler.join().unwrap();
-        }
-        serving
+        let sampler_result = if let Some(sampler) = sampler {
+            sampler
+                .join()
+                .map_err(|_| io::Error::other("standby sampler panicked"))
+        } else {
+            Ok(())
+        };
+        serving.and(sampler_result)
     });
     let workers = if drained { core.join_workers() } else { Ok(()) };
     served.and(workers)?;
@@ -1071,7 +1078,7 @@ where
 fn poll_stop_signal(signals: &libc::sigset_t, duration: Duration) -> io::Result<bool> {
     // Readiness waits at most one short polling interval for the original stop signals.
     let timeout = libc::timespec {
-        tv_sec: 0,
+        tv_sec: duration.as_secs().try_into().unwrap_or(libc::time_t::MAX),
         tv_nsec: duration.subsec_nanos().into(),
     };
     // SAFETY: Both inputs remain valid and no signal information is requested.

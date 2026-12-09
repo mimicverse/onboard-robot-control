@@ -54,6 +54,33 @@ impl Sample {
             .map(|(positions, velocities)| (positions.as_slice(), velocities.as_slice()))
             .unwrap_or((&self.positions, &self.velocities))
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_sample(
+        positions: Vec<f64>,
+        velocities: Vec<f64>,
+        enabled: Vec<bool>,
+    ) -> Self {
+        Self {
+            ns: 1,
+            sampled_at_boottime_ms: 1,
+            observed: Instant::now(),
+            positions,
+            velocities,
+            encoder: None,
+            enabled,
+            angular_velocity: [0.0; 3],
+            gravity: [0.0, 0.0, -1.0],
+            root_orientation_wxyz: [1.0, 0.0, 0.0, 0.0],
+            pose: Pose {
+                step: 1,
+                position_world: [0.0; 3],
+                velocity_world: [0.0; 3],
+                forward_world: [1.0, 0.0, 0.0],
+                projected_gravity: [0.0, 0.0, -1.0],
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -414,10 +441,8 @@ impl Plant {
                         indices,
                         positions,
                         actuation == ActuationPhase::Receiver,
-                        self.trace_targets.then_some((
-                            transaction.generation.get(),
-                            transaction.request.get(),
-                        )),
+                        self.trace_targets
+                            .then_some((transaction.generation.get(), transaction.request.get())),
                     ),
                 )
                 .map_err(io::Error::other)?;

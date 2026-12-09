@@ -12,10 +12,11 @@ use onboard_hardware_sdk::{
 use onboard_robot_control_core::{
     BodyBinding, BodyFeedback, BodyHandbackNotice, BodyMode, BodyScope, BodyStopConfirmation,
     BodyStopTime, Core, DeviceBinding, JointRange, MissingCandidate, Mode, ModeScope,
-    ObservationPermit, PolicyMode, PrefixEvidence, ReferenceInput, ResetProgress, RunBinding,
-    RunConfig, Source, SourceRole, TrackingMode, TransitionInput, WalkAcceleration, WalkInput,
-    read_host_stop,
+    ObservationPermit, PolicyMode, PrefixEvidence, ReferenceInput, RunBinding, RunConfig, Source,
+    SourceRole, TrackingMode, TransitionInput, WalkAcceleration, WalkInput, read_host_stop,
 };
+#[cfg(feature = "simulation")]
+use onboard_robot_control_core::{BodyCancelReset, ResetProgress};
 use onboard_robot_control_sdk::{
     BodyObservation, BodyVelocity, BootTime, Client, Command, ControlPolicy, ExecutionBinding,
     FragmentOutput, JointFeedback, ManagedState, Management, MotionEnd, Observation, Operation,
@@ -44,11 +45,12 @@ const PERIOD: Duration = Duration::from_millis(20);
 const ADOPTION_MARGIN: Duration = Duration::from_millis(1);
 const MODES: [&str; 4] = ["walk-up", "descent", "walk-down", "rise"];
 const SETTLEMENT: &str = "settlement";
+const HOLD_OBSERVED: &str = "hold-observed";
 
 fn authorized_modes() -> BTreeSet<String> {
     MODES
         .into_iter()
-        .chain([SETTLEMENT])
+        .chain([SETTLEMENT, HOLD_OBSERVED])
         .map(str::to_owned)
         .collect()
 }
@@ -134,7 +136,9 @@ struct State {
     torque: bool,
     enables: usize,
     revokes: usize,
+    #[cfg(feature = "simulation")]
     reset_generation: Option<u64>,
+    #[cfg(feature = "simulation")]
     resets: usize,
     retired: usize,
     last_write_ns: u64,
@@ -150,6 +154,7 @@ enum PauseAt {
     InFlight,
     Adopted,
     BeforeRevoke,
+    #[cfg(feature = "simulation")]
     Reset,
 }
 
@@ -177,11 +182,14 @@ struct DeviceState {
     displaced: Arc<AtomicBool>,
     faulted: Arc<AtomicBool>,
     moving_after_stop: Arc<AtomicBool>,
+    feedback_limit_margin_rad: f64,
+    #[cfg(feature = "simulation")]
     fail_reset: Arc<AtomicBool>,
     fail_stop_read: Arc<AtomicBool>,
     cancel_settlement_max_wait: Option<Duration>,
     stop_reads: Arc<AtomicUsize>,
     stop_feedback: Arc<Mutex<Option<StopFeedbackOverride>>>,
+    cycle_feedback: Arc<Mutex<Option<StopFeedbackOverride>>>,
     paused: Arc<(Mutex<PausedCycle>, Condvar)>,
 }
 
@@ -197,6 +205,7 @@ impl fmt::Display for InitialCycleError {
 impl std::error::Error for InitialCycleError {}
 
 impl DeviceState {
+    #[cfg(feature = "simulation")]
     fn reset_cancel(
         &self,
         generation: u64,
@@ -443,7 +452,11 @@ impl JointControl for Body {
         }
         assert!(self.prepared.replace((tx, end)).is_none());
         self.state.pause_cycle(PauseAt::Read);
-        self.read(end).map(Arc::new)
+        let mut batch = self.read(end)?;
+        if let Some(override_fn) = *self.state.cycle_feedback.lock().unwrap() {
+            override_fn(&mut batch);
+        }
+        Ok(Arc::new(batch))
     }
 
     fn discard_cycle(&mut self, tx: Transaction) {
@@ -593,14 +606,32 @@ fn open(
     state: DeviceState,
     notice: Option<Arc<BodyHandbackNotice>>,
 ) -> (Arc<Core<Body>>, Arc<BodyFeedback>) {
-    open_fixture(path, state, notice, None)
+    let mut options =
+        onboard_robot_control_core::BodyOptions::default().with_body_observations(true);
+    options.handback = notice;
+    open_with_options(path, state, options)
 }
 
+#[cfg(feature = "simulation")]
 fn open_fixture(
     path: &Path,
     state: DeviceState,
     notice: Option<Arc<BodyHandbackNotice>>,
-    reset: Option<onboard_robot_control_core::BodyCancelReset<DeviceState>>,
+    reset: Option<BodyCancelReset<DeviceState>>,
+) -> (Arc<Core<Body>>, Arc<BodyFeedback>) {
+    let mut options =
+        onboard_robot_control_core::BodyOptions::default().with_body_observations(true);
+    options.handback = notice;
+    if let Some(reset) = reset {
+        options = options.with_cancel_reset(reset);
+    }
+    open_with_options(path, state, options)
+}
+
+fn open_with_options(
+    path: &Path,
+    state: DeviceState,
+    options: onboard_robot_control_core::BodyOptions<Body>,
 ) -> (Arc<Core<Body>>, Arc<BodyFeedback>) {
     let body = Arc::new(BodyFeedback::new(0.01).unwrap());
     let layout = layout();
@@ -670,6 +701,37 @@ fn open_fixture(
         })
         .collect::<Vec<_>>();
     modes.push(Mode {
+        name: HOLD_OBSERVED.into(),
+        priority: 1,
+        preempts: BTreeSet::new(),
+        scope: ModeScope::Body(BodyMode {
+            scope: BodyScope::Joints(resources()),
+            synchronized_feedback: true,
+            tracking: Some(Box::new(TrackingMode {
+                slots: 2.try_into().unwrap(),
+                period: PERIOD,
+                startup_timeout: Duration::from_millis(500),
+                cycle_budget: PERIOD,
+                policy: PolicyMode {
+                    input: ReferenceInput::Positions,
+                    evaluator: Arc::new(Policy {
+                        transition: false,
+                        reject_candidate: true,
+                        prepare_walk_slots: 0,
+                    }),
+                    new_state: None,
+                    snapshot_words: 0,
+                    action_words: 1,
+                    horizon: 1.try_into().unwrap(),
+                    workers: 1.try_into().unwrap(),
+                    submission_budget: Duration::from_millis(3),
+                    prefix_evidence: PrefixEvidence::Adoption,
+                    missing: MissingCandidate::HoldObserved,
+                },
+            })),
+        }),
+    });
+    modes.push(Mode {
         name: SETTLEMENT.into(),
         priority: 1,
         preempts: BTreeSet::new(),
@@ -701,6 +763,7 @@ fn open_fixture(
             max_sample_span: Duration::from_millis(5),
             adoption_margin: ADOPTION_MARGIN,
             stopped_velocity_rad_per_s: 0.05,
+            feedback_limit_margin_rad: state.feedback_limit_margin_rad,
             stop_confirmation: BodyStopConfirmation {
                 minimum_duration: Duration::from_millis(3),
                 max_sample_gap: Duration::from_millis(90),
@@ -742,10 +805,6 @@ fn open_fixture(
             fixture_stop_read as onboard_robot_control_core::BodyStopRead<Body>,
         ))
     };
-    let mut options =
-        onboard_robot_control_core::BodyOptions::default().with_body_observations(true);
-    options.handback = notice;
-    options.cancel_reset = reset;
     let core = Core::open_body(binding, path, open, options).unwrap();
     (core, body)
 }
@@ -2328,6 +2387,7 @@ fn failed_stop_feedback_is_saved_on_each_original_release() {
                 grant,
                 device_generation: Some(generation),
                 handed_back: false,
+                world_reset_verified: false,
                 evidence: evidence.into(),
             }
         );
@@ -2374,6 +2434,7 @@ fn failed_stop_feedback_is_saved_on_each_original_release() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(feature = "simulation")]
 #[test]
 fn simulation_cancel_uses_verified_reset_after_an_ordinary_release() {
     let root = std::env::temp_dir().join(format!("rc-simulation-reset-{}", std::process::id()));
@@ -2494,8 +2555,8 @@ fn simulation_cancel_uses_verified_reset_after_an_ordinary_release() {
         );
         drop(db);
         assert!(
-            matches!(&finished, Outcome::Closed { handed_back: true, device_generation: Some(device), evidence, .. }
-            if *device == generation && evidence.contains("initial stand pose verified"))
+            matches!(&finished, Outcome::Closed { handed_back: true, world_reset_verified: true, device_generation: Some(device), evidence, .. }
+            if *device == generation && evidence.contains("initial pose verified"))
         );
         assert_eq!(query(&mut reader, OperationKind::Release, 2), ordinary);
         assert_eq!(call(&mut reader, cancel(4)), finished);
@@ -2538,6 +2599,7 @@ fn simulation_cancel_uses_verified_reset_after_an_ordinary_release() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(feature = "simulation")]
 #[test]
 fn interrupted_submit_preserves_the_first_scheduler_close_and_device_original() {
     let root = std::env::temp_dir().join(format!("rc-interrupted-close-{}", std::process::id()));
@@ -2656,6 +2718,7 @@ fn interrupted_submit_preserves_the_first_scheduler_close_and_device_original() 
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(feature = "simulation")]
 #[test]
 fn active_simulation_cancel_fences_without_sampling_and_preserves_reset_failure() {
     let root =
@@ -2723,6 +2786,7 @@ fn active_simulation_cancel_fences_without_sampling_and_preserves_reset_failure(
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(feature = "simulation")]
 #[test]
 fn an_unverified_reset_of_a_released_simulation_can_be_recovered_or_drained() {
     let root = std::env::temp_dir().join(format!("rc-unverified-reset-{}", std::process::id()));
@@ -2827,6 +2891,7 @@ fn an_unverified_reset_of_a_released_simulation_can_be_recovered_or_drained() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(feature = "simulation")]
 #[test]
 fn expired_simulation_cancel_keeps_the_original_fence_and_cannot_reset_a_retired_run() {
     let root = std::env::temp_dir().join(format!(
@@ -2923,6 +2988,7 @@ fn expired_simulation_cancel_keeps_the_original_fence_and_cannot_reset_a_retired
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(feature = "simulation")]
 #[test]
 fn first_release_recovers_an_automatically_fenced_simulation_grant() {
     let root = std::env::temp_dir().join(format!("rc-original-stop-{}", std::process::id()));
@@ -3005,6 +3071,7 @@ fn first_release_recovers_an_automatically_fenced_simulation_grant() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(feature = "simulation")]
 #[test]
 fn simulation_cancel_preserves_an_ordinary_stop_waiting_for_its_ledger_write() {
     let root =
@@ -3021,6 +3088,7 @@ fn simulation_cancel_preserves_an_ordinary_stop_waiting_for_its_ledger_write() {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg(feature = "simulation")]
 enum CancelRace {
     Busy,
     Rejected,
@@ -3028,6 +3096,7 @@ enum CancelRace {
     Expired,
 }
 
+#[cfg(feature = "simulation")]
 fn ordinary_stop_and_cancel_race(path: &Path, case: CancelRace) {
     let reject_commit = case == CancelRace::Rejected;
     let state = DeviceState::default();
@@ -3183,6 +3252,7 @@ fn ordinary_stop_and_cancel_race(path: &Path, case: CancelRace) {
     reader_worker.join().unwrap().unwrap();
 }
 
+#[cfg(feature = "simulation")]
 #[test]
 fn simulation_release_commit_remains_in_drain_after_a_joined_handback() {
     let root =
@@ -3254,6 +3324,7 @@ fn simulation_release_commit_remains_in_drain_after_a_joined_handback() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(feature = "simulation")]
 #[test]
 fn fenced_simulation_release_requires_a_new_in_range_window() {
     fn outside(batch: &mut joint::Batch) {
@@ -3324,7 +3395,7 @@ fn fenced_simulation_release_requires_a_new_in_range_window() {
         });
         assert!(
             matches!(&outcome, Outcome::Closed {
-            grant: original, device_generation: Some(device), handed_back, evidence
+            grant: original, device_generation: Some(device), handed_back, evidence, ..
         } if *original == grant && *device == generation && *handed_back == after.is_none() && evidence.contains(expected)),
             "{outcome:?}"
         );
@@ -3342,6 +3413,7 @@ fn fenced_simulation_release_requires_a_new_in_range_window() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(feature = "simulation")]
 #[test]
 fn numbered_stop_recovery_waits_online_for_later_stopped_feedback() {
     let root = std::env::temp_dir().join(format!("rc-online-cancel-{}", std::process::id()));
@@ -3812,5 +3884,314 @@ fn body_notice_requires_durable_confirmation_of_the_original_generation() {
     core.drain().unwrap();
     core.join_workers().unwrap();
     drop(core);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn feedback_limit_margin_allows_bounded_compliance_without_widening_commands() {
+    fn compliant_overshoot(batch: &mut joint::Batch) {
+        batch.samples[0].1.as_mut().unwrap().position_rad = Some(-1.005);
+    }
+    fn excessive_overshoot(batch: &mut joint::Batch) {
+        batch.samples[0].1.as_mut().unwrap().position_rad = Some(-1.025);
+    }
+
+    let root = std::env::temp_dir().join(format!("rc-feedback-margin-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+
+    // 1. Margin accepts compliant feedback overshoot (-1.005 rad within [-1, 1] +/- 0.02 rad)
+    //    while still rejecting commanded targets outside [-1, 1].
+    let state = DeviceState {
+        feedback_limit_margin_rad: 0.02,
+        ..DeviceState::default()
+    };
+    let (core, _) = open(&root.join("within.sqlite"), state.clone(), None);
+    let (mut peer, worker) = session(&core);
+    let until = BootTime::after(Duration::from_secs(2)).unwrap();
+    let Outcome::Granted { grant, .. } = call(
+        &mut peer,
+        Request::Acquire {
+            number: 1,
+            binding: "fixture".into(),
+            mode: SETTLEMENT.into(),
+            resources: resources(),
+            until: until.clone(),
+        },
+    ) else {
+        panic!("expected discrete grant");
+    };
+    assert!(matches!(
+        call(&mut peer, manual_enable(grant, 1)),
+        Outcome::Submitted { .. }
+    ));
+    let in_range = call(
+        &mut peer,
+        Request::Submit {
+            number: 2,
+            grant,
+            command: Command::Positions(vec![
+                onboard_robot_control_sdk::JointPosition {
+                    joint: "joint-1".into(),
+                    position_rad: -0.5,
+                },
+                onboard_robot_control_sdk::JointPosition {
+                    joint: "joint-2".into(),
+                    position_rad: 0.0,
+                },
+            ]),
+            until: until.clone(),
+        },
+    );
+    assert!(
+        matches!(in_range, Outcome::Submitted { .. }),
+        "in-range command should succeed, got {in_range:?}"
+    );
+    let out_of_range_command = call(
+        &mut peer,
+        Request::Submit {
+            number: 3,
+            grant,
+            command: Command::Positions(vec![
+                onboard_robot_control_sdk::JointPosition {
+                    joint: "joint-1".into(),
+                    position_rad: -1.005,
+                },
+                onboard_robot_control_sdk::JointPosition {
+                    joint: "joint-2".into(),
+                    position_rad: 0.0,
+                },
+            ]),
+            until,
+        },
+    );
+    assert!(
+        matches!(&out_of_range_command, Outcome::Denied(reason) if reason.contains("out-of-range")),
+        "commanded target outside [-1, 1] must stay denied, got {out_of_range_command:?}"
+    );
+    *state.stop_feedback.lock().unwrap() = Some(compliant_overshoot);
+    let released = call(
+        &mut peer,
+        Request::Release {
+            number: 4,
+            target: ReleaseTarget::Grant(grant),
+        },
+    );
+    assert!(
+        matches!(
+            released,
+            Outcome::Closed {
+                handed_back: true,
+                ..
+            }
+        ),
+        "compliant stop feedback within margin should hand back cleanly, got {released:?}"
+    );
+    drop(peer);
+    worker.join().unwrap().unwrap();
+    core.drain().unwrap();
+    core.join_workers().unwrap();
+    drop(core);
+
+    // 2. Overshoot beyond the configured margin (-1.025 rad > 0.02 margin) is still rejected.
+    let state = DeviceState {
+        feedback_limit_margin_rad: 0.02,
+        ..DeviceState::default()
+    };
+    let (core, _) = open(&root.join("beyond.sqlite"), state.clone(), None);
+    let (mut peer, worker) = session(&core);
+    let (grant, _) = acquire_manual(&mut peer);
+    assert!(matches!(
+        call(&mut peer, manual_enable(grant, 1)),
+        Outcome::Submitted { .. }
+    ));
+    *state.stop_feedback.lock().unwrap() = Some(excessive_overshoot);
+    let rejected = call(
+        &mut peer,
+        Request::Release {
+            number: 2,
+            target: ReleaseTarget::Grant(grant),
+        },
+    );
+    assert!(
+        matches!(
+            &rejected,
+            Outcome::Closed { handed_back: false, evidence, .. }
+                if evidence.contains("outside binding [-1, 1] rad (+/- 0.02 rad feedback margin)")
+        ),
+        "feedback past configured margin must fail handback, got {rejected:?}"
+    );
+    assert_eq!(core.managed_state(), ManagedState::NeedsSettlement);
+    *state.stop_feedback.lock().unwrap() = Some(compliant_overshoot);
+    let recovered = call(
+        &mut peer,
+        Request::Release {
+            number: 3,
+            target: ReleaseTarget::CancelLocomotion(grant),
+        },
+    );
+    assert!(
+        matches!(
+            recovered,
+            Outcome::Closed {
+                handed_back: true,
+                ..
+            }
+        ),
+        "returning within margin should settle cleanly, got {recovered:?}"
+    );
+    drop(peer);
+    worker.join().unwrap().unwrap();
+    core.drain().unwrap();
+    core.join_workers().unwrap();
+    drop(core);
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn hold_observed_clamps_compliant_feedback_and_rejects_beyond_margin() {
+    fn compliant_overshoot(batch: &mut joint::Batch) {
+        batch.samples[0].1.as_mut().unwrap().position_rad = Some(-1.005);
+    }
+    fn excessive_overshoot(batch: &mut joint::Batch) {
+        batch.samples[0].1.as_mut().unwrap().position_rad = Some(-1.025);
+    }
+    let position_reference = || Command::Reference {
+        sequence: 1,
+        slots: 1.try_into().unwrap(),
+        positions: vec![
+            onboard_robot_control_sdk::JointPosition {
+                joint: "joint-1".into(),
+                position_rad: 0.0,
+            },
+            onboard_robot_control_sdk::JointPosition {
+                joint: "joint-2".into(),
+                position_rad: 0.0,
+            },
+        ],
+    };
+
+    let root = std::env::temp_dir().join(format!("rc-hold-observed-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+
+    // 1. Within margin (-1.005 rad for [-1, 1] +/- 0.02): HoldObserved submits strictly clamped -1.0 rad.
+    let state = DeviceState {
+        feedback_limit_margin_rad: 0.02,
+        ..DeviceState::default()
+    };
+    let (core, _) = open(&root.join("within.sqlite"), state.clone(), None);
+    let (mut owner, worker) = session(&core);
+    let until = BootTime::after(Duration::from_secs(2)).unwrap();
+    let Outcome::Granted { grant, .. } = call(
+        &mut owner,
+        Request::Acquire {
+            number: 1,
+            binding: "fixture".into(),
+            mode: HOLD_OBSERVED.into(),
+            resources: resources(),
+            until: until.clone(),
+        },
+    ) else {
+        panic!("expected HoldObserved tracking grant");
+    };
+    assert!(matches!(
+        call(&mut owner, manual_enable(grant, 1)),
+        Outcome::Submitted { .. }
+    ));
+    *state.cycle_feedback.lock().unwrap() = Some(compliant_overshoot);
+    let submitted = call(
+        &mut owner,
+        Request::Submit {
+            number: 2,
+            grant,
+            command: position_reference(),
+            until: until.clone(),
+        },
+    );
+    assert!(
+        matches!(submitted, Outcome::Scheduled { .. }),
+        "HoldObserved within margin should schedule tracking slot, got {submitted:?}"
+    );
+    let writes = wait(|| {
+        let writes = state.operations.lock().unwrap().writes.clone();
+        (!writes.is_empty()).then_some(writes)
+    });
+    for (_, position) in &writes {
+        assert!(
+            (-1.0..=1.0).contains(position),
+            "commanded hold position {position} must remain inside [-1.0, 1.0]"
+        );
+    }
+    assert_eq!(writes[0].1, -1.0);
+    *state.cycle_feedback.lock().unwrap() = None;
+    let _ = call(
+        &mut owner,
+        Request::Release {
+            number: 3,
+            target: ReleaseTarget::Grant(grant),
+        },
+    );
+    drop(owner);
+    worker.join().unwrap().unwrap();
+    core.drain().unwrap();
+    core.join_workers().unwrap();
+    drop(core);
+
+    // 2. Beyond margin (-1.025 rad > 0.02): feedback is rejected before HoldObserved can write.
+    let state = DeviceState {
+        feedback_limit_margin_rad: 0.02,
+        ..DeviceState::default()
+    };
+    let (core, _) = open(&root.join("beyond.sqlite"), state.clone(), None);
+    let (mut owner, worker) = session(&core);
+    let until = BootTime::after(Duration::from_secs(2)).unwrap();
+    let Outcome::Granted { grant, .. } = call(
+        &mut owner,
+        Request::Acquire {
+            number: 1,
+            binding: "fixture".into(),
+            mode: HOLD_OBSERVED.into(),
+            resources: resources(),
+            until: until.clone(),
+        },
+    ) else {
+        panic!("expected HoldObserved tracking grant");
+    };
+    assert!(matches!(
+        call(&mut owner, manual_enable(grant, 1)),
+        Outcome::Submitted { .. }
+    ));
+    *state.cycle_feedback.lock().unwrap() = Some(excessive_overshoot);
+    let scheduled = call(
+        &mut owner,
+        Request::Submit {
+            number: 2,
+            grant,
+            command: position_reference(),
+            until,
+        },
+    );
+    assert!(
+        matches!(scheduled, Outcome::Scheduled { .. }),
+        "expected scheduled slot before feedback rejection, got {scheduled:?}"
+    );
+    wait(|| (state.operations.lock().unwrap().revokes >= 1).then_some(()));
+    assert!(
+        state.operations.lock().unwrap().writes.is_empty(),
+        "no position command may be written when feedback exceeds margin"
+    );
+    *state.cycle_feedback.lock().unwrap() = None;
+    drop(owner);
+    worker.join().unwrap().unwrap();
+    wait_for_drain(&core);
+    core.join_workers().unwrap();
+    drop(core);
+
     std::fs::remove_dir_all(root).unwrap();
 }

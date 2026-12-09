@@ -4,6 +4,10 @@
 //! Compile-time simulation boundary for `onboard-robot-control-core` when
 //! built with the `simulation` feature enabled.
 
+mod cancel;
+pub use cancel::{BodyCancelReset, ResetProgress};
+pub(crate) use cancel::{CancelResetSlot, ResettingSlot};
+
 use crate::{
     BodyStopConfirmation, Core, SessionSource,
     binding::invalid,
@@ -90,6 +94,7 @@ pub struct PoweredHandoffPreparation {
     pub next_mode: String,
     pub axes: Vec<api::PoweredEntryAxis>,
     pub stopped_velocity_rad_per_s: f64,
+    pub feedback_limit_margin_rad: f64,
     pub stop_confirmation: BodyStopConfirmation,
     pub end: Instant,
 }
@@ -218,6 +223,7 @@ impl<B: Device> Drop for IdleResetReservation<B> {
         gate.operations -= 1;
         if self.verified {
             gate.last_handback = None;
+            gate.resetting.set_handback_authority(None);
             gate.reset_required = false;
             gate.phase = Gate::Free;
         } else {
@@ -320,6 +326,7 @@ impl Record {
                 grant,
                 device_generation: Some(generation),
                 handed_back: true,
+                world_reset_verified: false,
                 evidence: format!(
                     "Operator simulation reset verified the requested pose (record {id})"
                 ),
@@ -544,7 +551,10 @@ impl<B: Device> Core<B> {
                             match core.ordinary.try_lock() {
                                 Ok(device) => break device,
                                 Err(TryLockError::WouldBlock) => {
-                                    std::thread::sleep(Duration::from_millis(1))
+                                    std::thread::sleep(
+                                        Duration::from_millis(1)
+                                            .min(end.saturating_duration_since(Instant::now())),
+                                    );
                                 }
                                 Err(TryLockError::Poisoned(_)) => {
                                     return Err(io::Error::other("Body device lock failed"));
@@ -631,7 +641,7 @@ impl<B: Device> Core<B> {
         let dynamics = self
             .body_dynamics
             .as_ref()
-            .ok_or_else(|| invalid("powered handoff requires Native MuJoCo"))?;
+            .ok_or_else(|| invalid("powered handoff requires a simulation dynamics backend"))?;
         loop {
             Connection::require_open(connection)?;
             {
@@ -654,7 +664,9 @@ impl<B: Device> Core<B> {
             if self.powered_source_ready(dynamics, predecessor.device_generation)? {
                 return Ok(());
             }
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::sleep(
+                Duration::from_millis(2).min(end.saturating_duration_since(Instant::now())),
+            );
         }
     }
 
@@ -664,8 +676,10 @@ impl<B: Device> Core<B> {
         predecessor: api::LocomotionPredecessor,
         end: Instant,
     ) -> io::Result<Owner> {
-        if !self.body_dynamics.is_some() {
-            return Err(invalid("powered handoff requires Native MuJoCo"));
+        if self.body_dynamics.0.is_none() {
+            return Err(invalid(
+                "powered handoff requires a simulation dynamics backend",
+            ));
         }
         let mut gate = self.gate.lock().unwrap();
         let Gate::Open(old) = &gate.phase else {
@@ -784,6 +798,7 @@ impl<B: Device> Core<B> {
                 .powered_entry()
                 .ok_or_else(|| invalid("receiving policy has no qualified powered entry"))?,
             stopped_velocity_rad_per_s: body.stopped_velocity_rad_per_s,
+            feedback_limit_margin_rad: body.feedback_limit_margin_rad,
             stop_confirmation: body.stop_confirmation,
             end: preparation_end,
         };
@@ -813,6 +828,7 @@ impl<B: Device> Core<B> {
                         owner.device = Some(generation);
                         owner.powered_from = linked;
                         gate.last_handback = None;
+                        gate.resetting.set_handback_authority(None);
                         gate.powered_handoff = None;
                         gate.phase = Gate::Opening(owner.clone());
                         generation

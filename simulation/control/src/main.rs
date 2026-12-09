@@ -369,6 +369,7 @@ impl Hardware {
         run_binding: String,
         deadline: std::time::Instant,
         observation_period: Duration,
+        feedback_limit_margin_rad: f64,
         substep_trace: Option<PathBuf>,
     ) -> io::Result<(body::Body, Option<motion::Provider>)> {
         let observer_cpus = self
@@ -440,11 +441,16 @@ impl Hardware {
         let mut body = body::Body::new(
             plant,
             binding,
-            (run_binding, deadline, observation_period),
             body,
-            self.receipt_capacity,
-            capture,
-            observer_cpus,
+            body::BodyInit {
+                run_binding,
+                startup_deadline: deadline,
+                observation_period,
+                feedback_limit_margin_rad,
+                receipt_capacity: self.receipt_capacity,
+                capture,
+                observer_cpus,
+            },
         )?;
         if let Some(trace) = trace {
             body.enable_substep_trace(trace)?;
@@ -545,6 +551,7 @@ struct PreparedSimulation {
     hardware: Hardware,
     binding: String,
     observation_period: Duration,
+    feedback_limit_margin_rad: f64,
 }
 
 struct SimulationAssembly {
@@ -595,6 +602,7 @@ impl BodyAssembly for SimulationAssembly {
         let BodyPrepareContext::Motion {
             binding,
             stop_confirmation,
+            feedback_limit_margin_rad,
             policies,
             ..
         } = context
@@ -624,6 +632,7 @@ impl BodyAssembly for SimulationAssembly {
                 hardware: body,
                 binding: binding.to_owned(),
                 observation_period,
+                feedback_limit_margin_rad,
             },
             joints,
         })
@@ -639,6 +648,7 @@ impl BodyAssembly for SimulationAssembly {
             prepared.binding,
             deadline,
             prepared.observation_period,
+            prepared.feedback_limit_margin_rad,
             self.substep_trace.take(),
         )?;
         if Instant::now() >= deadline {
@@ -695,5 +705,45 @@ impl BodyAssembly for SimulationAssembly {
                 capture_confirmation: self.substep_trace.is_some(),
             })),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hardware_qualification_serialization_ignores_observer_cpus() {
+        let make_hardware = |observer_cpus| Hardware {
+            scene: FrozenAsset {
+                path: PathBuf::from("/tmp/scene.xml"),
+                sha256: "a".repeat(64),
+            },
+            scenario: serde_json::json!({ "actuator": "sampled_pd_motor" }),
+            period: Duration::from_millis(20),
+            robot_pose: None,
+            receipt_capacity: NonZeroUsize::new(8).unwrap(),
+            joints: vec![Axis {
+                id: 1,
+                name: "joint-1".into(),
+                limits_rad: [-1.0, 1.0],
+            }],
+            initial_pose: FrozenAsset {
+                path: PathBuf::from("/tmp/initial.json"),
+                sha256: "b".repeat(64),
+            },
+            reset_poses: BTreeMap::new(),
+            motion: None,
+            observer_cpus,
+            head_axes: None,
+        };
+        let without_cpus = serde_json::to_vec(&make_hardware(None)).unwrap();
+        let with_cpus = serde_json::to_vec(&make_hardware(Some(vec![0, 1]))).unwrap();
+        assert_eq!(without_cpus, with_cpus);
+        assert!(
+            !std::str::from_utf8(&with_cpus)
+                .unwrap()
+                .contains("observer_cpus")
+        );
     }
 }

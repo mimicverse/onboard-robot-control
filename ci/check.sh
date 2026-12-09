@@ -5,46 +5,107 @@
 set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1
 cd "$(dirname "$0")/.."
-if (( $# )); then
-    echo 'Usage: ci/check.sh' >&2
-    exit 2
+
+with_simulation=0
+allow_dirty=0
+while (( $# )); do
+    case $1 in
+        --with-simulation) with_simulation=1 ;;
+        --allow-dirty) allow_dirty=1 ;;
+        *)
+            echo 'Usage: ci/check.sh [--with-simulation] [--allow-dirty]' >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+
+if (( ! allow_dirty )); then
+    source_changes=$(git status --porcelain)
+    if [[ -n $source_changes ]]; then
+        echo 'Software verification requires a clean checkout.' >&2
+        exit 2
+    fi
 fi
-source_changes=$(git status --porcelain)
-if [[ -n $source_changes ]]; then
-    echo 'Software verification requires a clean checkout.' >&2
-    exit 2
+
+python3 -B ci/check_disclosure.py --repo .
+for script in ci/*.sh; do
+    bash -n "$script"
+done
+if command -v shellcheck >/dev/null 2>&1; then
+    shellcheck -x -P SCRIPTDIR ci/*.sh
+elif [[ ${CI:-} == true ]]; then
+    echo 'shellcheck is required in CI.' >&2
+    exit 1
 fi
-python3 ci/check_disclosure.py --repo .
+python3 -B -c 'import ast, pathlib, sys; [ast.parse(pathlib.Path(p).read_bytes(), p) for p in sys.argv[1:]]' \
+    ci/*.py simulation/mujoco/*.py
+
 hardware_sdk=$(ci/prepare.sh)
-python3 ci/dependencies.py "$hardware_sdk"
+python3 -B ci/dependencies.py "$hardware_sdk"
+rustfmt --edition 2024 --check ci/consumer/src/main.rs ci/consumer/src/mock_body.rs ci/consumer/client/src/lib.rs
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo test --workspace --all-features --locked
-if python3 -B -c 'import mujoco, numpy' >/dev/null 2>&1; then
-    python3 -B -m unittest simulation/mujoco/test_actuator.py
+
+sim_python=
+for candidate in "${SIM_PYTHON:-}" python3.12 python3; do
+    if [[ -n $candidate ]] && command -v "$candidate" >/dev/null 2>&1 &&
+        "$candidate" -B -c 'import mujoco, numpy' >/dev/null 2>&1; then
+        sim_python=$candidate
+        break
+    fi
+done
+if [[ -n $sim_python ]]; then
+    "$sim_python" -B -m unittest simulation/mujoco/test_actuator.py
+elif (( with_simulation )) || [[ ${CI:-} == true ]]; then
+    echo 'MuJoCo and NumPy are required to run simulation/mujoco/test_actuator.py.' >&2
+    exit 1
+else
+    echo 'WARNING: skipping simulation/mujoco/test_actuator.py (mujoco/numpy unavailable).' >&2
 fi
 
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
+
+if (( with_simulation )); then
+    sim_pyo3=${PYO3_PYTHON:-${sim_python:-$(command -v python3.12 || command -v python3)}}
+    cargo fmt --manifest-path simulation/control/Cargo.toml --all -- --check
+    PYO3_PYTHON="$sim_pyo3" CARGO_TARGET_DIR="$scratch/sim-control-target" \
+        cargo clippy --manifest-path simulation/control/Cargo.toml --all-targets --locked -- -D warnings
+    PYO3_PYTHON="$sim_pyo3" CARGO_TARGET_DIR="$scratch/sim-control-target" \
+        cargo test --manifest-path simulation/control/Cargo.toml --all-targets --locked
+fi
+
 # Cargo identifies its temporary verification registry by path. Each candidate
-# gets an isolated registry so repeated 0.1.0 development builds use these bytes.
-cargo package --workspace --exclude onboard-robot-control-assembly \
-    --locked --target-dir "$scratch/build"
-python3 ci/dependencies.py --prepare-reference "$hardware_sdk" "$scratch/build/package" "$scratch"
-python3 ci/dependencies.py --reference "$hardware_sdk" \
+# gets an isolated registry so repeated development builds use these bytes.
+package_flags=(--workspace --exclude onboard-robot-control-assembly --locked --target-dir "$scratch/build")
+if (( allow_dirty )); then
+    package_flags+=(--allow-dirty)
+fi
+cargo package "${package_flags[@]}"
+python3 -B ci/check_disclosure.py --artifact "$scratch/build/package"
+python3 -B ci/dependencies.py --prepare-reference "$hardware_sdk" "$scratch/build/package" "$scratch"
+python3 -B ci/dependencies.py --reference "$hardware_sdk" \
     "$scratch"/build/package/onboard-robot-control-runtime-*.crate "$scratch"
 for package in sdk core runtime locomotion teaching operator; do
     cmp LICENSE "$scratch/packages/$package/LICENSE"
 done
 export CARGO_TARGET_DIR="$scratch/consumer-build"
+(cd "$scratch" && cargo clippy --locked --offline --all-targets -- -D warnings)
 (cd "$scratch" && cargo build --locked --offline)
 operator="$CARGO_TARGET_DIR/release/onboard-robot-control-operator"
 (cd "$scratch" && cargo build --release --locked --offline -p onboard-robot-control-operator)
 mkdir -p "$scratch/work"
 "$CARGO_TARGET_DIR/debug/test-assembly" "$scratch/work" "$operator"
 
+if (( allow_dirty )); then
+    exit 0
+fi
+
+mkdir -p target
 publish=$(mktemp -d target/.check-output.XXXXXXXX)
 trap 'rm -rf -- "$scratch" "$publish"' EXIT
 mkdir "$publish/package" "$publish/verification"

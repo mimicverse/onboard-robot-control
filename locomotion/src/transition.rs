@@ -341,7 +341,7 @@ impl Motion {
         let offset = u32::try_from(elapsed / period).ok()?;
         let remaining = self.schedule.slots.get().checked_sub(offset)?;
         // The forward policy sustains the endpoint after the planned blend.
-        // The reverse policy retains the bound standing target after the plan.
+        // The reverse policy retains the bound bipedal target after the plan.
         Some(if self.reverse {
             remaining.max(1)
         } else {

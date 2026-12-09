@@ -290,11 +290,11 @@ dependencies = [
 
 [[package]]
 name = "onboard-hardware-sdk"
-version = "0.12.1"
+version = "0.12.2"
 
 [[package]]
 name = "onboard-robot-control-assembly"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "onboard-robot-control-locomotion",
  "onboard-robot-control-runtime",
@@ -306,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "onboard-robot-control-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "onboard-hardware-sdk",
@@ -319,7 +319,7 @@ dependencies = [
 
 [[package]]
 name = "onboard-robot-control-locomotion"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libloading",
  "onboard-robot-control-sdk",
@@ -332,7 +332,7 @@ dependencies = [
 
 [[package]]
 name = "onboard-robot-control-runtime"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "onboard-hardware-sdk",
@@ -345,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "onboard-robot-control-sdk"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rustix",
  "serde",
@@ -354,7 +354,7 @@ dependencies = [
 
 [[package]]
 name = "onboard-simulation-control"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "libc",

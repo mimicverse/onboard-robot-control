@@ -96,7 +96,14 @@ source can query the installed modes before acquiring a device. Observation
 connections remain authorized until disconnection or explicit revocation.
 
 For Body, `control.device` supplies `max_feedback_age`, `max_sample_span`,
-`adoption_margin`, `stopped_velocity_rad_per_s`, and `stop_confirmation`.
+`adoption_margin`, `stopped_velocity_rad_per_s`, `stop_confirmation`, and an
+optional `feedback_limit_margin_rad` (default `0.0`, range `0.0..=0.05` rad).
+When non-zero, `feedback_limit_margin_rad` widens only the measured feedback
+range `[min_rad - margin, max_rad + margin]` to tolerate mechanical or solver
+limit compliance; commanded targets remain strictly bounded by `[min_rad, max_rad]`.
+During powered handoff between locomotion modes, the same margin applies to the
+mode's entry limits (the intersection of the policy range and calibrated joint
+limits) while commanded ramp and hold targets stay clamped inside those limits.
 The stop confirmation requires a nonzero `minimum_duration` inside the
 protection budget and a nonzero `max_sample_gap`. Covering the duration requires
 at least `ceil(minimum_duration / max_sample_gap) + 1` samples. The protection

@@ -325,6 +325,32 @@ pub struct JointRange {
     pub max_rad: f64,
 }
 
+impl JointRange {
+    /// Inclusive measured-feedback bounds widened by a non-negative compliance margin.
+    /// Commanded targets always remain strictly bounded by `[self.min_rad, self.max_rad]`.
+    pub fn feedback_bounds(self, margin_rad: f64) -> (f64, f64) {
+        (self.min_rad - margin_rad, self.max_rad + margin_rad)
+    }
+
+    /// Return whether a measured joint position lies within the allowed feedback bounds.
+    pub fn contains_feedback(self, position_rad: f64, margin_rad: f64) -> bool {
+        let (min_rad, max_rad) = self.feedback_bounds(margin_rad);
+        (min_rad..=max_rad).contains(&position_rad)
+    }
+
+    /// Format the commanded range and optional compliance margin for diagnostic messages.
+    pub fn describe_feedback_bounds(self, margin_rad: f64) -> String {
+        if margin_rad > 0.0 {
+            format!(
+                "[{}, {}] rad (+/- {margin_rad} rad feedback margin)",
+                self.min_rad, self.max_rad
+            )
+        } else {
+            format!("[{}, {}] rad", self.min_rad, self.max_rad)
+        }
+    }
+}
+
 /// Fixed hardware identity and admitted range in the provider's assembly order.
 pub(super) struct BoundJoint {
     pub device: joint::Joint,
@@ -364,6 +390,9 @@ pub struct BodyBinding {
     pub max_sample_span: Duration,
     pub adoption_margin: Duration,
     pub stopped_velocity_rad_per_s: f64,
+    /// Non-negative compliance margin beyond commanded joint limits accepted in measured feedback.
+    /// Commanded targets always remain strictly within each joint's `[min_rad, max_rad]`.
+    pub feedback_limit_margin_rad: f64,
     pub stop_confirmation: BodyStopConfirmation,
 }
 
@@ -683,6 +712,13 @@ impl RunBinding {
 }
 
 impl BodyBinding {
+    /// Upper bound on configured measured-feedback compliance margin beyond joint limits.
+    pub const MAX_FEEDBACK_LIMIT_MARGIN_RAD: f64 = 0.05;
+
+    pub fn valid_feedback_limit_margin(margin_rad: f64) -> bool {
+        margin_rad.is_finite() && (0.0..=Self::MAX_FEEDBACK_LIMIT_MARGIN_RAD).contains(&margin_rad)
+    }
+
     fn configured(&self) -> bool {
         let ids: BTreeSet<_> = self.joints.values().map(|joint| joint.device_id).collect();
         !self.joints.is_empty()
@@ -693,6 +729,7 @@ impl BodyBinding {
             && !self.adoption_margin.is_zero()
             && self.stopped_velocity_rad_per_s.is_finite()
             && self.stopped_velocity_rad_per_s >= 0.0
+            && Self::valid_feedback_limit_margin(self.feedback_limit_margin_rad)
     }
 
     fn mode_configured<Policy>(
@@ -869,10 +906,10 @@ impl BodyBinding {
                     "Body stop feedback for {name}: joint alarm is active"
                 )));
             }
-            if !(r.min_rad..=r.max_rad).contains(&position) {
+            if !r.contains_feedback(position, self.feedback_limit_margin_rad) {
                 let error = reject(format_args!(
-                    "Body stop feedback for {name}: position {position} rad is outside binding [{}, {}] rad",
-                    r.min_rad, r.max_rad,
+                    "Body stop feedback for {name}: position {position} rad is outside binding {}",
+                    r.describe_feedback_bounds(self.feedback_limit_margin_rad),
                 ));
                 if requirement != FeedbackRequirement::RecoveringSimulationStop {
                     return Err(error);

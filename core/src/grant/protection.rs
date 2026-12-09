@@ -51,9 +51,8 @@ impl<B: Device> Core<B> {
             pending.insert(key.clone(), target.clone());
         }
         if let ReleaseTarget::CancelLocomotion(grant) = target
-            && let Some(reset) = self.body_cancel_reset
+            && let Some(result) = self.try_cancel_simulation(session, *grant, request)
         {
-            let result = self.cancel_simulation(session, *grant, request, reset);
             // A worker owns the reservation if only the final WAL write remains.
             if !matches!(&result, Ok(Outcome::Pending)) {
                 self.releasing.lock().unwrap().remove(&key);
@@ -79,7 +78,7 @@ impl<B: Device> Core<B> {
                 }
                 let (owner, transferred) = {
                     let gate = self.gate.lock().unwrap();
-                    let current = gate.phase.owner();
+                    let current = gate.owner();
                     let owner = current
                         .filter(|o| o.grant == grant && o.source == source)
                         .cloned();
@@ -97,7 +96,7 @@ impl<B: Device> Core<B> {
                         && let Some(generation) = o.device
                         && match target {
                             ReleaseTarget::Grant(_) => {
-                                self.body_cancel_reset.is_some()
+                                self.body_cancel_reset.is_configured()
                                     && session.skill
                                     && o.scheduler.as_ref().is_some_and(|stream| stream.manual())
                                     // Automatic protection commits the stop on the acquisition,
@@ -117,7 +116,7 @@ impl<B: Device> Core<B> {
                     {
                         return Ok(Outcome::Pending);
                     }
-                    if self.body_cancel_reset.is_some() {
+                    if self.body_cancel_reset.is_configured() {
                         let (outcome, pending_commit) =
                             self.close_simulation_release(&o, source, request)?;
                         retrying = pending_commit;
@@ -151,7 +150,7 @@ impl<B: Device> Core<B> {
                 };
             };
             match self.settle_release(ticket, out.clone()) {
-                Err(_) if self.body_cancel_reset.is_some() => {
+                Err(_) if self.body_cancel_reset.is_configured() => {
                     self.retry_release_commit(source, request, move |core, ticket| {
                         core.settle_release(Some(ticket), out.clone()).map(drop)
                     });
@@ -249,6 +248,7 @@ impl<B: Device> Core<B> {
             grant,
             device_generation: None,
             handed_back: true,
+            world_reset_verified: false,
             evidence: "application withdrawn before device acquisition".into(),
         }
     }
@@ -258,7 +258,7 @@ impl<B: Device> Core<B> {
             && gate
                 .last_handback
                 .is_some_and(|last| last.grant == grant && last.generation == generation)
-            && gate.phase.owner().is_none_or(|owner| owner.grant == grant)
+            && gate.owner().is_none_or(|owner| owner.grant == grant)
             && let Some(notice) = &self.body_handback
         {
             notice.publish(generation);
@@ -348,13 +348,13 @@ impl<B: Device> Core<B> {
         {
             gate.powered_handoff = None;
         }
-        let Some(current) = gate.phase.owner().filter(|o| o.grant == owner.grant) else {
+        let Some(current) = gate.owner().filter(|o| o.grant == owner.grant) else {
             return ClosePlan::Finished;
         };
         let fenced = match gate.phase {
             Gate::Closing { .. }
             | Gate::Settling { .. }
-            | Gate::Resetting(_)
+            | Gate::ResetReserved
             | Gate::AwaitingHandoff {
                 successor: Some(_), ..
             } => return ClosePlan::Pending(current.clone()),
@@ -495,6 +495,7 @@ impl<B: Device> Core<B> {
             grant: owner.grant,
             device_generation: owner.device,
             handed_back: result.is_ok(),
+            world_reset_verified: false,
             evidence: {
                 let handoff = match result {
                     Ok(evidence) => evidence.into(),
@@ -513,7 +514,7 @@ impl<B: Device> Core<B> {
             check: Some(check),
             // Keep an ordinary simulation stop's receipt ordered before any
             // explicit reset can publish a different outcome for this grant.
-            finish_claim_after_publish: self.body_cancel_reset.is_none(),
+            finish_claim_after_publish: !self.body_cancel_reset.is_configured(),
         }
     }
 
@@ -712,11 +713,12 @@ impl<B: Device> Core<B> {
                         } = &**outcome
                             && current.device == Some(*generation)
                         {
+                            let authority_until = current.authorized_until();
                             gate.last_handback = Some(Handback {
                                 grant: *grant,
                                 generation: *generation,
-                                authority_until: current.authorized_until(),
                             });
+                            gate.resetting.set_handback_authority(authority_until);
                             self.publish_cancel(&gate, cancelled);
                         }
                         gate.phase = if gate.reset_reserved {

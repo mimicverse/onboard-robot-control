@@ -9,8 +9,8 @@ use onboard_hardware_sdk::{
     },
 };
 use onboard_robot_control_runtime::{
-    BodyDynamics, BodyFeedback, BodyStopTime, CommitPoweredHandoff, PoweredHandoffPreparation,
-    ResetProgress, SimulationObservations,
+    BodyDynamics, BodyFeedback, BodyStopTime, CommitPoweredHandoff, JointRange,
+    PoweredHandoffPreparation, ResetProgress, SimulationObservations,
 };
 use onboard_robot_control_sdk::{ActuationPhase, BodyObservation, BootTime, monotonic_ns};
 use parking_lot::{Condvar, Mutex, MutexGuard};
@@ -142,6 +142,7 @@ pub struct Body {
     revocation: Revocation,
     passive_worker: Option<JoinHandle<()>>,
     binding: Arc<Binding>,
+    feedback_limit_margin_rad: f64,
     body: Option<BodyFeedback>,
     last_body_sample: Option<Instant>,
     cycle: Option<Cycle>,
@@ -577,16 +578,32 @@ impl Revocation {
     }
 }
 
+pub struct BodyInit {
+    pub run_binding: String,
+    pub startup_deadline: Instant,
+    pub observation_period: Duration,
+    pub feedback_limit_margin_rad: f64,
+    pub receipt_capacity: NonZeroUsize,
+    pub capture: Option<Arc<Capture>>,
+    pub observer_cpus: Option<rustix::thread::CpuSet>,
+}
+
 impl Body {
     pub fn new(
         plant: Plant,
         binding: Binding,
-        new_world: (String, Instant, Duration),
         body: Option<BodyFeedback>,
-        receipt_capacity: NonZeroUsize,
-        capture: Option<Arc<Capture>>,
-        observer_cpus: Option<rustix::thread::CpuSet>,
+        init: BodyInit,
     ) -> io::Result<Self> {
+        let BodyInit {
+            run_binding,
+            startup_deadline,
+            observation_period,
+            feedback_limit_margin_rad,
+            receipt_capacity,
+            capture,
+            observer_cpus,
+        } = init;
         if plant.timestep.is_zero() {
             return Err(invalid("MuJoCo physics timestep must be positive"));
         }
@@ -602,7 +619,6 @@ impl Body {
                 let _ = writeln!(io::stderr().lock(), "{event}");
             }
         })?;
-        let (run_binding, startup_deadline, observation_period) = new_world;
         let observations = plant.observations().unwrap_or_default();
         let shared = Arc::new(Shared {
             timestep: plant.timestep,
@@ -635,6 +651,7 @@ impl Body {
             revocation: Revocation(shared),
             passive_worker: Some(passive_worker),
             binding: Arc::new(binding),
+            feedback_limit_margin_rad,
             body,
             last_body_sample: None,
             cycle: None,
@@ -759,7 +776,12 @@ impl Body {
                 if !device.plant.powered_handoff_supported()? {
                     return Err(invalid("Powered handoff lost real ground support"));
                 }
-                self.validate_handoff_feedback(&frame, &scope, &limits)?;
+                self.validate_handoff_feedback(
+                    &frame,
+                    &scope,
+                    &limits,
+                    preparation.feedback_limit_margin_rad,
+                )?;
                 let (encoder_positions, _) = frame.joint_feedback();
                 let elapsed = phase.ramp_elapsed(frame.pose.step, shared.timestep)?;
                 let ready = phase.sample_ready(&frame, &spec, elapsed);
@@ -889,28 +911,15 @@ impl Body {
         frame: &Sample,
         scope: &[usize],
         limits: &[[f64; 2]],
+        feedback_limit_margin_rad: f64,
     ) -> io::Result<()> {
-        let (encoder_positions, encoder_velocities) = frame.joint_feedback();
-        for &axis in scope {
-            let [minimum, maximum] = limits[axis];
-            let position = encoder_positions[axis];
-            let name = &self.binding.joints[axis].name;
-            if !(minimum..=maximum).contains(&position) {
-                return Err(invalid(&format!(
-                    "Powered handoff feedback for {name}: position {position} rad outside [{minimum}, {maximum}]"
-                )));
-            }
-            if !encoder_velocities[axis].is_finite()
-                || !frame.positions[axis].is_finite()
-                || !frame.velocities[axis].is_finite()
-                || !frame.enabled[axis]
-            {
-                return Err(invalid(&format!(
-                    "Invalid powered handoff feedback for {name}"
-                )));
-            }
-        }
-        Ok(())
+        validate_handoff_feedback_for_binding(
+            &self.binding,
+            frame,
+            scope,
+            limits,
+            feedback_limit_margin_rad,
+        )
     }
 
     pub fn reset_idle(
@@ -1244,7 +1253,13 @@ impl Body {
                     "MuJoCo preload requires fresh disabled-axis feedback",
                 )));
             }
-            positions[0] = sample.positions[axis];
+            positions[0] = clamp_preload_position(
+                &self.binding,
+                axis,
+                sample.positions[axis],
+                self.feedback_limit_margin_rad,
+            )
+            .map_err(not_sent)?;
             *pose = sample.pose;
         }
         device.sample = None;
@@ -1309,22 +1324,8 @@ impl Body {
         Ok(adopted)
     }
 
-    fn hold_positions(batch: &Batch, scope: &[usize]) -> io::Result<Vec<f64>> {
-        scope
-            .iter()
-            .map(|&index| {
-                batch.samples[index]
-                    .1
-                    .as_ref()
-                    .ok()
-                    .filter(|feedback| !feedback.torque_enabled && !feedback.alarm)
-                    .and_then(|feedback| feedback.position_rad)
-                    .filter(|position| position.is_finite())
-                    .ok_or_else(|| {
-                        invalid("MuJoCo preload requires prepared feedback with torque off")
-                    })
-            })
-            .collect()
+    fn hold_positions(&self, batch: &Batch, scope: &[usize]) -> io::Result<Vec<f64>> {
+        hold_positions_for_binding(&self.binding, batch, scope, self.feedback_limit_margin_rad)
     }
 
     fn positions(&self, scope: &[usize], command: &JointCommand) -> io::Result<Option<Vec<f64>>> {
@@ -1346,7 +1347,7 @@ impl Body {
                 let joint = &self.binding.joints[index];
                 let [min, max] = joint
                     .position_limits_rad
-                    .expect("Simulation binding has configured joint limits");
+                    .ok_or_else(|| invalid("The bound joint has no position limits"))?;
                 values
                     .get(&joint.id)
                     .copied()
@@ -1645,7 +1646,7 @@ impl JointControl for Body {
         let actuation = cycle.actuation;
         let targets = match self.positions(&scope, &command)? {
             Some(positions) => Ok(Targets::Positions(positions)),
-            None => Self::hold_positions(&cycle.batch, &scope).map(Targets::Hold),
+            None => self.hold_positions(&cycle.batch, &scope).map(Targets::Hold),
         };
         before(deadline)?;
         let qualified = guard()?;
@@ -2013,5 +2014,206 @@ impl StopWindowTracker {
             min_position_margin_rad: track_position.then_some(self.position_margin),
             min_speed_margin_rad_s: self.speed_margin,
         }))
+    }
+}
+
+fn clamp_preload_position(
+    binding: &Binding,
+    axis: usize,
+    position_rad: f64,
+    feedback_limit_margin_rad: f64,
+) -> io::Result<f64> {
+    let joint = &binding.joints[axis];
+    let [min_rad, max_rad] = joint
+        .position_limits_rad
+        .ok_or_else(|| invalid("The bound joint has no position limits"))?;
+    let range = JointRange {
+        device_id: joint.id,
+        min_rad,
+        max_rad,
+    };
+    if !position_rad.is_finite()
+        || !range.contains_feedback(position_rad, feedback_limit_margin_rad)
+    {
+        return Err(invalid(&format!(
+            "MuJoCo preload feedback for {}: position {position_rad} rad is outside binding {}",
+            joint.name,
+            range.describe_feedback_bounds(feedback_limit_margin_rad),
+        )));
+    }
+    Ok(position_rad.clamp(min_rad, max_rad))
+}
+
+fn hold_positions_for_binding(
+    binding: &Binding,
+    batch: &Batch,
+    scope: &[usize],
+    feedback_limit_margin_rad: f64,
+) -> io::Result<Vec<f64>> {
+    scope
+        .iter()
+        .map(|&index| {
+            let position = batch.samples[index]
+                .1
+                .as_ref()
+                .ok()
+                .filter(|feedback| !feedback.torque_enabled && !feedback.alarm)
+                .and_then(|feedback| feedback.position_rad)
+                .filter(|position| position.is_finite())
+                .ok_or_else(|| {
+                    invalid("MuJoCo preload requires prepared feedback with torque off")
+                })?;
+            clamp_preload_position(binding, index, position, feedback_limit_margin_rad)
+        })
+        .collect()
+}
+
+fn validate_handoff_feedback_for_binding(
+    binding: &Binding,
+    frame: &Sample,
+    scope: &[usize],
+    limits: &[[f64; 2]],
+    feedback_limit_margin_rad: f64,
+) -> io::Result<()> {
+    let (encoder_positions, encoder_velocities) = frame.joint_feedback();
+    for &axis in scope {
+        let [min_rad, max_rad] = limits[axis];
+        let joint = &binding.joints[axis];
+        let range = JointRange {
+            device_id: joint.id,
+            min_rad,
+            max_rad,
+        };
+        let position = encoder_positions[axis];
+        if !range.contains_feedback(position, feedback_limit_margin_rad) {
+            return Err(invalid(&format!(
+                "Powered handoff feedback for {}: position {position} rad outside {}",
+                joint.name,
+                range.describe_feedback_bounds(feedback_limit_margin_rad),
+            )));
+        }
+        if !encoder_velocities[axis].is_finite()
+            || !frame.positions[axis].is_finite()
+            || !frame.velocities[axis].is_finite()
+            || !frame.enabled[axis]
+        {
+            return Err(invalid(&format!(
+                "Invalid powered handoff feedback for {}",
+                joint.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use onboard_hardware_sdk::joint::Joint;
+
+    fn test_binding() -> Binding {
+        Binding {
+            joints: vec![
+                Joint {
+                    id: 1,
+                    name: "left_ankle_pitch".into(),
+                    position_limits_rad: Some([-0.5, 0.5]),
+                    identified: true,
+                },
+                Joint {
+                    id: 2,
+                    name: "right_ankle_pitch".into(),
+                    position_limits_rad: Some([-0.5, 0.5]),
+                    identified: true,
+                },
+            ],
+        }
+    }
+
+    fn test_batch(binding: &Binding, positions: [f64; 2]) -> Batch {
+        let now = Instant::now();
+        Batch {
+            binding: Arc::new(binding.clone()),
+            started_at: now,
+            finished_at: now,
+            synchronized: true,
+            samples: binding
+                .joints
+                .iter()
+                .zip(positions)
+                .map(|(joint, position_rad)| {
+                    (
+                        joint.id,
+                        Ok(Feedback {
+                            torque_enabled: false,
+                            alarm: false,
+                            first_observed_at: now,
+                            last_observed_at: now,
+                            position_rad: Some(position_rad),
+                            velocity_rad_per_s: Some(0.0),
+                        }),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn single_joint_preload_clamps_within_margin_and_rejects_beyond() {
+        let binding = test_binding();
+        assert_eq!(
+            clamp_preload_position(&binding, 0, -0.515, 0.02).unwrap(),
+            -0.5
+        );
+        assert_eq!(
+            clamp_preload_position(&binding, 0, 0.52, 0.02).unwrap(),
+            0.5
+        );
+        assert_eq!(
+            clamp_preload_position(&binding, 0, 0.25, 0.02).unwrap(),
+            0.25
+        );
+        let beyond = clamp_preload_position(&binding, 0, -0.525, 0.02).unwrap_err();
+        assert_eq!(beyond.kind(), io::ErrorKind::InvalidInput);
+        assert!(beyond.to_string().contains("+/- 0.02 rad feedback margin"));
+
+        let zero_margin = clamp_preload_position(&binding, 0, -0.501, 0.0).unwrap_err();
+        assert_eq!(zero_margin.kind(), io::ErrorKind::InvalidInput);
+        assert!(clamp_preload_position(&binding, 0, f64::NAN, 0.02).is_err());
+    }
+
+    #[test]
+    fn hold_positions_clamps_within_margin_and_rejects_beyond() {
+        let binding = test_binding();
+        let within = test_batch(&binding, [-0.512, 0.518]);
+        let held = hold_positions_for_binding(&binding, &within, &[0, 1], 0.02).unwrap();
+        assert_eq!(held, vec![-0.5, 0.5]);
+
+        let beyond = test_batch(&binding, [-0.53, 0.0]);
+        let err = hold_positions_for_binding(&binding, &beyond, &[0, 1], 0.02).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("left_ankle_pitch"));
+    }
+
+    #[test]
+    fn validate_handoff_feedback_accepts_within_margin_and_rejects_beyond() {
+        let binding = test_binding();
+        let entry_limits = [[-0.4, 0.4], [-0.4, 0.4]];
+
+        let within = Sample::test_sample(vec![-0.415, 0.419], vec![0.0, 0.0], vec![true, true]);
+        validate_handoff_feedback_for_binding(&binding, &within, &[0, 1], &entry_limits, 0.02)
+            .expect("compliant overshoot within entry-limit margin should be accepted");
+
+        let beyond = Sample::test_sample(vec![-0.425, 0.0], vec![0.0, 0.0], vec![true, true]);
+        let err =
+            validate_handoff_feedback_for_binding(&binding, &beyond, &[0, 1], &entry_limits, 0.02)
+                .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("+/- 0.02 rad feedback margin"));
+
+        let zero_margin =
+            validate_handoff_feedback_for_binding(&binding, &within, &[0, 1], &entry_limits, 0.0)
+                .unwrap_err();
+        assert_eq!(zero_margin.kind(), io::ErrorKind::InvalidInput);
     }
 }

@@ -7,11 +7,11 @@ mod mock_body;
 
 use mock_body::MockBody;
 use onboard_robot_control_core::{
-    Core, DeviceBinding, BodyBinding, BodyMode, BodyScope, BodyStopConfirmation, JointRange,
+    BodyBinding, BodyMode, BodyScope, BodyStopConfirmation, Core, DeviceBinding, JointRange,
     MissingCandidate, Mode, ModeScope, PolicyMode, PrefixEvidence, ReferenceInput, RunBinding,
     RunConfig, Source, SourceRole, TrackingMode, read_host_stop,
 };
-use onboard_robot_control_sdk::{Client, BootTime, Outcome, Request};
+use onboard_robot_control_sdk::{BootTime, Client, Outcome, Request};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs, io,
@@ -55,47 +55,48 @@ fn build_binding(uid: u32, joint: &str, id: u8, limit: f64, gain: f64) -> RunBin
         },
     );
 
-    let mut modes = Vec::new();
-    modes.push(Mode {
-        name: "discrete".into(),
-        priority: 1,
-        preempts: BTreeSet::new(),
-        scope: ModeScope::Body(BodyMode {
-            scope: BodyScope::Body,
-            tracking: None,
-            synchronized_feedback: true,
-        }),
-    });
-    modes.push(Mode {
-        name: "tracking".into(),
-        priority: 2,
-        preempts: BTreeSet::from(["discrete".into()]),
-        scope: ModeScope::Body(BodyMode {
-            scope: BodyScope::Body,
-            tracking: Some(Box::new(TrackingMode {
-                policy: PolicyMode {
-                    input: ReferenceInput::Positions,
-                    evaluator: Arc::new(Tracking {
-                        gain,
-                        requirement: Requirement::Any,
-                    }),
-                    new_state: None,
-                    snapshot_words: 0,
-                    action_words: 0,
-                    horizon: NonZeroUsize::new(1).unwrap(),
-                    workers: NonZeroUsize::new(1).unwrap(),
-                    submission_budget: Duration::from_millis(6),
-                    prefix_evidence: PrefixEvidence::Adoption,
-                    missing: MissingCandidate::Protect,
-                },
-                slots: NonZeroU32::new(4).unwrap(),
-                period: Duration::from_millis(20),
-                startup_timeout: Duration::from_secs(2),
-                cycle_budget: Duration::from_millis(14),
-            })),
-            synchronized_feedback: true,
-        }),
-    });
+    let modes = vec![
+        Mode {
+            name: "discrete".into(),
+            priority: 1,
+            preempts: BTreeSet::new(),
+            scope: ModeScope::Body(BodyMode {
+                scope: BodyScope::Body,
+                tracking: None,
+                synchronized_feedback: true,
+            }),
+        },
+        Mode {
+            name: "tracking".into(),
+            priority: 2,
+            preempts: BTreeSet::from(["discrete".into()]),
+            scope: ModeScope::Body(BodyMode {
+                scope: BodyScope::Body,
+                tracking: Some(Box::new(TrackingMode {
+                    policy: PolicyMode {
+                        input: ReferenceInput::Positions,
+                        evaluator: Arc::new(Tracking {
+                            gain,
+                            requirement: Requirement::Any,
+                        }),
+                        new_state: None,
+                        snapshot_words: 0,
+                        action_words: 0,
+                        horizon: NonZeroUsize::new(1).unwrap(),
+                        workers: NonZeroUsize::new(1).unwrap(),
+                        submission_budget: Duration::from_millis(6),
+                        prefix_evidence: PrefixEvidence::Adoption,
+                        missing: MissingCandidate::Protect,
+                    },
+                    slots: NonZeroU32::new(4).unwrap(),
+                    period: Duration::from_millis(20),
+                    startup_timeout: Duration::from_secs(2),
+                    cycle_budget: Duration::from_millis(14),
+                })),
+                synchronized_feedback: true,
+            }),
+        },
+    ];
 
     let mut sources = BTreeMap::new();
     sources.insert(
@@ -118,6 +119,7 @@ fn build_binding(uid: u32, joint: &str, id: u8, limit: f64, gain: f64) -> RunBin
                 max_sample_span: Duration::from_millis(5),
                 adoption_margin: Duration::from_millis(4),
                 stopped_velocity_rad_per_s: 0.05,
+                feedback_limit_margin_rad: 0.0,
                 stop_confirmation: BodyStopConfirmation {
                     minimum_duration: Duration::from_millis(20),
                     max_sample_gap: Duration::from_millis(10),

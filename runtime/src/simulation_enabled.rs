@@ -33,7 +33,9 @@ impl<B: JointControl + Send + 'static> SimulationHooks<B> {
     }
 
     pub(crate) fn apply_to(self, options: &mut BodyOptions<B>) {
-        options.cancel_reset = self.cancel_reset;
+        if let Some(cancel_reset) = self.cancel_reset {
+            *options = std::mem::take(options).with_cancel_reset(cancel_reset);
+        }
         if let Some(dynamics) = self.dynamics {
             *options = std::mem::take(options).with_dynamics_boxed(dynamics);
         }

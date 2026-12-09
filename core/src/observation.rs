@@ -563,12 +563,13 @@ impl<B: Device> Core<B> {
         batch: &joint::Batch,
     ) -> io::Result<Vec<(u8, Option<String>, JointObservation)>> {
         let mut samples = Vec::with_capacity(batch.samples.len());
-        for (id, data) in &batch.samples {
+        for (index, (id, data)) in batch.samples.iter().enumerate() {
             let joint = batch
                 .binding
                 .joints
-                .iter()
-                .find(|joint| joint.id == *id)
+                .get(index)
+                .filter(|joint| joint.id == *id)
+                .or_else(|| batch.binding.joints.iter().find(|joint| joint.id == *id))
                 .map(|joint| joint.name.clone());
             let value = match data {
                 Ok(f) => JointObservation::Measured {

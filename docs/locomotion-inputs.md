@@ -25,4 +25,4 @@ Use the manifest for a specific version at [Onboard Releases](https://github.com
 
 Use the SHA-256 digests in the release manifest to verify each ONNX file, its model manifest and the shared transition reference. The target Profile selects those files. The loader checks the ONNX digest in each model manifest and the reference digest in each transition model's `transition_reference_sha256` metadata.
 
-The target Profile binds the model joints to the calibrated body order, limits and execution settings. Gimbal following and teaching playback have their own inputs. See the [model contract](walk-model.md) for tensor order, units and validation.
+The target Profile binds the model joints to the calibrated body order, limits and execution settings. Gimbal following and teaching playback have their own inputs. See the [model contract](locomotion-model.md) for tensor order, units and validation.

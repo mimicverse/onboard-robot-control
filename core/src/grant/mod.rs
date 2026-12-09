@@ -17,7 +17,7 @@ use crate::{
 };
 use onboard_robot_control_sdk::{
     self as api, BootTime, ManagedState, Operation, OperationKind, Outcome, ReleaseTarget, Request,
-    SimulationResetOutcome, SimulationResetReport, monotonic_ns,
+    monotonic_ns,
 };
 use std::{
     io,
@@ -248,7 +248,7 @@ pub(super) struct SubmissionAuthority {
     pub(super) expiration: Arc<Expiration>,
 }
 
-pub(super) enum Gate {
+pub(crate) enum Gate {
     Free,
     Opening(Owner),
     Open(Owner),
@@ -272,28 +272,19 @@ pub(super) enum Gate {
     },
     ResetRequired,
     ResetReserved,
-    Resetting(Resetting),
     Isolated,
 }
 impl Gate {
-    pub(super) fn owner(&self) -> Option<&Owner> {
+    pub(crate) fn owner(&self) -> Option<&Owner> {
         match self {
             Self::Opening(o)
             | Self::Open(o)
             | Self::Closing { owner: o, .. }
             | Self::Settling { owner: o, .. }
             | Self::AwaitingHandoff { owner: o, .. } => Some(o),
-            Self::Resetting(reset) => reset.owner.as_ref(),
             _ => None,
         }
     }
-}
-
-pub(super) struct Resetting {
-    grant: u64,
-    owner: Option<Owner>,
-    authority_until: u64,
-    _check: Option<StopCheck>,
 }
 
 pub(super) enum ClosePlan {
@@ -302,12 +293,12 @@ pub(super) enum ClosePlan {
     Finished,
 }
 
-pub(super) struct Protection {
-    outcome: Arc<Outcome>,
-    fenced: bool,
-    claimed: bool,
-    check: Option<StopCheck>,
-    finish_claim_after_publish: bool,
+pub(crate) struct Protection {
+    pub(crate) outcome: Arc<Outcome>,
+    pub(crate) fenced: bool,
+    pub(crate) claimed: bool,
+    pub(crate) check: Option<StopCheck>,
+    pub(crate) finish_claim_after_publish: bool,
 }
 
 impl Protection {
@@ -324,10 +315,10 @@ impl Protection {
 
 /// Own the same-generation fence and stopped check as one device attempt.
 /// Other callers join its result without issuing device operations.
-struct StopCheck(Arc<AtomicBool>);
+pub(crate) struct StopCheck(Arc<AtomicBool>);
 
 impl StopCheck {
-    fn claim(active: &Arc<AtomicBool>) -> Option<Self> {
+    pub(crate) fn claim(active: &Arc<AtomicBool>) -> Option<Self> {
         active
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .ok()
@@ -341,25 +332,29 @@ impl Drop for StopCheck {
     }
 }
 
-pub(super) struct GateState {
-    pub(super) phase: Gate,
-    pub(super) admitting: bool,
+pub(crate) struct GateState {
+    pub(crate) phase: Gate,
+    pub(crate) admitting: bool,
     pub(super) operations: usize,
     standby_revision: u64,
     pub(crate) last_handback: Option<Handback>,
     pub(crate) reset_reserved: bool,
     pub(crate) reset_required: bool,
+    pub(crate) resetting: crate::simulation::ResettingSlot,
     pub(crate) powered_handoff: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct Handback {
-    grant: u64,
-    generation: u64,
-    authority_until: Option<u64>,
+    pub(crate) grant: u64,
+    pub(crate) generation: u64,
 }
 
 impl GateState {
+    pub(crate) fn owner(&self) -> Option<&Owner> {
+        self.phase.owner().or_else(|| self.resetting.owner())
+    }
+
     pub(super) fn new(unresolved: bool) -> Self {
         // A replacement process has no evidence of isolation merely because it restarted.
         Self {
@@ -374,12 +369,13 @@ impl GateState {
             last_handback: None,
             reset_reserved: false,
             reset_required: false,
+            resetting: crate::simulation::ResettingSlot::none(),
             powered_handoff: None,
         }
     }
 
     fn withdraw_unclaimed(&mut self, grant: u64) -> bool {
-        if self.phase.owner().is_some_and(|owner| owner.grant == grant) {
+        if self.owner().is_some_and(|owner| owner.grant == grant) {
             // The grant acquired the gate since Release read its Pending row.
             return false;
         }
@@ -436,7 +432,7 @@ impl Drop for OperationInFlight<'_> {
     }
 }
 
-pub(super) fn acquisition(request: &Request) -> Option<(&str, &str, &[String], &BootTime)> {
+pub(crate) fn acquisition(request: &Request) -> Option<(&str, &str, &[String], &BootTime)> {
     match request {
         Request::Acquire {
             binding,
@@ -499,7 +495,7 @@ impl<B: Device> Core<B> {
             let same_binding = config.scope_mode(binding, mode, resources);
             // The UUID distinguishes candidates. Only a provider can verify
             // a newly created world before it is allowed to take possession.
-            let new_world_candidate = self.body_cancel_reset.is_some()
+            let new_world_candidate = self.body_cancel_reset.is_configured()
                 && binding != config.identity
                 && simulation_profile_identity(binding)
                     .zip(simulation_profile_identity(&config.identity))
@@ -559,7 +555,7 @@ impl<B: Device> Core<B> {
                 continue;
             }
             // A different world cannot add stop evidence for this fenced generation.
-            let preserve_grant_receipt = self.body_cancel_reset.is_some()
+            let preserve_grant_receipt = self.body_cancel_reset.is_configured()
                 && binding != config.identity
                 && old.generation_fenced
                 && matches!(
@@ -583,6 +579,7 @@ impl<B: Device> Core<B> {
                 &Outcome::Closed {
                     grant: old.id,
                     handed_back: false,
+                    world_reset_verified: false,
                     device_generation: device,
                     evidence: evidence.into(),
                 },
@@ -664,7 +661,7 @@ impl<B: Device> Core<B> {
             if gate.can_discard_fenced_simulation() {
                 None
             } else {
-                gate.phase.owner().cloned()
+                gate.owner().cloned()
             }
         };
         self.record.waiters.stop();
