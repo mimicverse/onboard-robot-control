@@ -45,11 +45,12 @@ const PERIOD: Duration = Duration::from_millis(20);
 const ADOPTION_MARGIN: Duration = Duration::from_millis(1);
 const MODES: [&str; 4] = ["walk-up", "descent", "walk-down", "rise"];
 const SETTLEMENT: &str = "settlement";
+const HOLD_OBSERVED: &str = "hold-observed";
 
 fn authorized_modes() -> BTreeSet<String> {
     MODES
         .into_iter()
-        .chain([SETTLEMENT])
+        .chain([SETTLEMENT, HOLD_OBSERVED])
         .map(str::to_owned)
         .collect()
 }
@@ -188,6 +189,7 @@ struct DeviceState {
     cancel_settlement_max_wait: Option<Duration>,
     stop_reads: Arc<AtomicUsize>,
     stop_feedback: Arc<Mutex<Option<StopFeedbackOverride>>>,
+    cycle_feedback: Arc<Mutex<Option<StopFeedbackOverride>>>,
     paused: Arc<(Mutex<PausedCycle>, Condvar)>,
 }
 
@@ -450,7 +452,11 @@ impl JointControl for Body {
         }
         assert!(self.prepared.replace((tx, end)).is_none());
         self.state.pause_cycle(PauseAt::Read);
-        self.read(end).map(Arc::new)
+        let mut batch = self.read(end)?;
+        if let Some(override_fn) = *self.state.cycle_feedback.lock().unwrap() {
+            override_fn(&mut batch);
+        }
+        Ok(Arc::new(batch))
     }
 
     fn discard_cycle(&mut self, tx: Transaction) {
@@ -694,6 +700,37 @@ fn open_with_options(
             }
         })
         .collect::<Vec<_>>();
+    modes.push(Mode {
+        name: HOLD_OBSERVED.into(),
+        priority: 1,
+        preempts: BTreeSet::new(),
+        scope: ModeScope::Body(BodyMode {
+            scope: BodyScope::Joints(resources()),
+            synchronized_feedback: true,
+            tracking: Some(Box::new(TrackingMode {
+                slots: 2.try_into().unwrap(),
+                period: PERIOD,
+                startup_timeout: Duration::from_millis(500),
+                cycle_budget: PERIOD,
+                policy: PolicyMode {
+                    input: ReferenceInput::Positions,
+                    evaluator: Arc::new(Policy {
+                        transition: false,
+                        reject_candidate: true,
+                        prepare_walk_slots: 0,
+                    }),
+                    new_state: None,
+                    snapshot_words: 0,
+                    action_words: 1,
+                    horizon: 1.try_into().unwrap(),
+                    workers: 1.try_into().unwrap(),
+                    submission_budget: Duration::from_millis(3),
+                    prefix_evidence: PrefixEvidence::Adoption,
+                    missing: MissingCandidate::HoldObserved,
+                },
+            })),
+        }),
+    });
     modes.push(Mode {
         name: SETTLEMENT.into(),
         priority: 1,
@@ -4008,6 +4045,151 @@ fn feedback_limit_margin_allows_bounded_compliance_without_widening_commands() {
     drop(peer);
     worker.join().unwrap().unwrap();
     core.drain().unwrap();
+    core.join_workers().unwrap();
+    drop(core);
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn hold_observed_clamps_compliant_feedback_and_rejects_beyond_margin() {
+    fn compliant_overshoot(batch: &mut joint::Batch) {
+        batch.samples[0].1.as_mut().unwrap().position_rad = Some(-1.005);
+    }
+    fn excessive_overshoot(batch: &mut joint::Batch) {
+        batch.samples[0].1.as_mut().unwrap().position_rad = Some(-1.025);
+    }
+    let position_reference = || Command::Reference {
+        sequence: 1,
+        slots: 1.try_into().unwrap(),
+        positions: vec![
+            onboard_robot_control_sdk::JointPosition {
+                joint: "joint-1".into(),
+                position_rad: 0.0,
+            },
+            onboard_robot_control_sdk::JointPosition {
+                joint: "joint-2".into(),
+                position_rad: 0.0,
+            },
+        ],
+    };
+
+    let root = std::env::temp_dir().join(format!("rc-hold-observed-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+
+    // 1. Within margin (-1.005 rad for [-1, 1] +/- 0.02): HoldObserved submits strictly clamped -1.0 rad.
+    let state = DeviceState {
+        feedback_limit_margin_rad: 0.02,
+        ..DeviceState::default()
+    };
+    let (core, _) = open(&root.join("within.sqlite"), state.clone(), None);
+    let (mut owner, worker) = session(&core);
+    let until = BootTime::after(Duration::from_secs(2)).unwrap();
+    let Outcome::Granted { grant, .. } = call(
+        &mut owner,
+        Request::Acquire {
+            number: 1,
+            binding: "fixture".into(),
+            mode: HOLD_OBSERVED.into(),
+            resources: resources(),
+            until: until.clone(),
+        },
+    ) else {
+        panic!("expected HoldObserved tracking grant");
+    };
+    assert!(matches!(
+        call(&mut owner, manual_enable(grant, 1)),
+        Outcome::Submitted { .. }
+    ));
+    *state.cycle_feedback.lock().unwrap() = Some(compliant_overshoot);
+    let submitted = call(
+        &mut owner,
+        Request::Submit {
+            number: 2,
+            grant,
+            command: position_reference(),
+            until: until.clone(),
+        },
+    );
+    assert!(
+        matches!(submitted, Outcome::Scheduled { .. }),
+        "HoldObserved within margin should schedule tracking slot, got {submitted:?}"
+    );
+    let writes = wait(|| {
+        let writes = state.operations.lock().unwrap().writes.clone();
+        (!writes.is_empty()).then_some(writes)
+    });
+    for (_, position) in &writes {
+        assert!(
+            (-1.0..=1.0).contains(position),
+            "commanded hold position {position} must remain inside [-1.0, 1.0]"
+        );
+    }
+    assert_eq!(writes[0].1, -1.0);
+    *state.cycle_feedback.lock().unwrap() = None;
+    let _ = call(
+        &mut owner,
+        Request::Release {
+            number: 3,
+            target: ReleaseTarget::Grant(grant),
+        },
+    );
+    drop(owner);
+    worker.join().unwrap().unwrap();
+    core.drain().unwrap();
+    core.join_workers().unwrap();
+    drop(core);
+
+    // 2. Beyond margin (-1.025 rad > 0.02): feedback is rejected before HoldObserved can write.
+    let state = DeviceState {
+        feedback_limit_margin_rad: 0.02,
+        ..DeviceState::default()
+    };
+    let (core, _) = open(&root.join("beyond.sqlite"), state.clone(), None);
+    let (mut owner, worker) = session(&core);
+    let until = BootTime::after(Duration::from_secs(2)).unwrap();
+    let Outcome::Granted { grant, .. } = call(
+        &mut owner,
+        Request::Acquire {
+            number: 1,
+            binding: "fixture".into(),
+            mode: HOLD_OBSERVED.into(),
+            resources: resources(),
+            until: until.clone(),
+        },
+    ) else {
+        panic!("expected HoldObserved tracking grant");
+    };
+    assert!(matches!(
+        call(&mut owner, manual_enable(grant, 1)),
+        Outcome::Submitted { .. }
+    ));
+    *state.cycle_feedback.lock().unwrap() = Some(excessive_overshoot);
+    let scheduled = call(
+        &mut owner,
+        Request::Submit {
+            number: 2,
+            grant,
+            command: position_reference(),
+            until,
+        },
+    );
+    assert!(
+        matches!(scheduled, Outcome::Scheduled { .. }),
+        "expected scheduled slot before feedback rejection, got {scheduled:?}"
+    );
+    wait(|| (state.operations.lock().unwrap().revokes >= 1).then_some(()));
+    assert!(
+        state.operations.lock().unwrap().writes.is_empty(),
+        "no position command may be written when feedback exceeds margin"
+    );
+    *state.cycle_feedback.lock().unwrap() = None;
+    drop(owner);
+    worker.join().unwrap().unwrap();
+    wait_for_drain(&core);
     core.join_workers().unwrap();
     drop(core);
 

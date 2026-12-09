@@ -657,6 +657,10 @@ impl<Policy, Setup> Control<BodyModeInput<Policy>, BodyDevice<Setup>> {
         self.device.stop_confirmation
     }
 
+    pub(super) fn feedback_limit_margin_rad(&self) -> f64 {
+        self.device.feedback_limit_margin_rad
+    }
+
     pub(super) fn tracking_policies(&self) -> Vec<BodyTrackingPolicy<&Policy>> {
         self.modes
             .iter()

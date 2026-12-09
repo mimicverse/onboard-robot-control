@@ -334,11 +334,6 @@ impl<B: Device> Core<B> {
                 Ok(end)
             },
         );
-        let world_verified = if physical.is_ok() && progress.fenced {
-            Some(true)
-        } else {
-            progress.started.then_some(false)
-        };
         let result = physical.and_then(|()| {
             if reset_end.is_none_or(|end| Instant::now() > end) {
                 Err(io::ErrorKind::TimedOut.into())
@@ -348,6 +343,12 @@ impl<B: Device> Core<B> {
                 Ok(())
             }
         });
+        let verified = result.is_ok();
+        let world_verified = if verified {
+            Some(true)
+        } else {
+            progress.started.then_some(false)
+        };
         if !progress.fenced {
             let owner = self.gate.lock().unwrap().owner().cloned();
             if let Some(owner) = owner {
@@ -355,7 +356,6 @@ impl<B: Device> Core<B> {
                 let _ = B::stop(self, &owner, protection_end, &mut progress.fenced, false);
             }
         }
-        let verified = result.is_ok();
         let outcome = Arc::new(Outcome::Closed {
             grant,
             device_generation: Some(generation),

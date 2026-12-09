@@ -86,6 +86,7 @@ if (( allow_dirty )); then
     package_flags+=(--allow-dirty)
 fi
 cargo package "${package_flags[@]}"
+python3 -B ci/check_disclosure.py --artifact "$scratch/build/package"
 python3 -B ci/dependencies.py --prepare-reference "$hardware_sdk" "$scratch/build/package" "$scratch"
 python3 -B ci/dependencies.py --reference "$hardware_sdk" \
     "$scratch"/build/package/onboard-robot-control-runtime-*.crate "$scratch"
@@ -99,6 +100,10 @@ operator="$CARGO_TARGET_DIR/release/onboard-robot-control-operator"
 (cd "$scratch" && cargo build --release --locked --offline -p onboard-robot-control-operator)
 mkdir -p "$scratch/work"
 "$CARGO_TARGET_DIR/debug/test-assembly" "$scratch/work" "$operator"
+
+if (( allow_dirty )); then
+    exit 0
+fi
 
 mkdir -p target
 publish=$(mktemp -d target/.check-output.XXXXXXXX)

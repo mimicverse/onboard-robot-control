@@ -806,7 +806,12 @@ impl Tracking {
                 .zip(self.axes.select(layout))
                 .zip(self.axes.select(&batch.samples))
             {
-                let observed = sample.as_ref().unwrap().position_rad.unwrap();
+                let observed = sample
+                    .as_ref()
+                    .ok()
+                    .and_then(|feedback| feedback.position_rad)
+                    .filter(|position| position.is_finite())
+                    .ok_or_else(|| invalid("missing observed joint position for hold"))?;
                 goal.position_rad = observed.clamp(joint.range.min_rad, joint.range.max_rad);
             }
         } else {

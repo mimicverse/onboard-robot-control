@@ -579,6 +579,7 @@ pub enum Outcome {
         grant: u64,
         device_generation: Option<u64>,
         handed_back: bool,
+        /// Confirmed simulation reset back to the configured initial pose.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         world_reset_verified: bool,
         evidence: String,

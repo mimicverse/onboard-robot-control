@@ -109,6 +109,7 @@ pub enum BodyPrepareContext<'a, Policy> {
     Motion {
         binding: &'a str,
         stop_confirmation: BodyStopConfirmation,
+        feedback_limit_margin_rad: f64,
         policies: Vec<BodyTrackingPolicy<&'a Policy>>,
         standby: Option<BodyStandbyTiming>,
     },
@@ -181,10 +182,6 @@ enum QualifiedBody<Policy, Setup> {
     Observation(BodyObservationBinding),
 }
 
-fn is_zero_f64(value: &f64) -> bool {
-    *value == 0.0
-}
-
 /// Portable timing and feedback conditions for the selected Body mode.
 #[derive(Serialize)]
 pub struct BodyProtection {
@@ -196,7 +193,6 @@ pub struct BodyProtection {
     max_sample_span: Duration,
     adoption_margin: Duration,
     stopped_velocity_rad_per_s: f64,
-    #[serde(skip_serializing_if = "is_zero_f64")]
     feedback_limit_margin_rad: f64,
     stop_confirmation: BodyStopConfirmation,
     synchronized_feedback: bool,
@@ -434,6 +430,7 @@ impl<'a> RuntimeHost<'a> {
                 let context = BodyPrepareContext::Motion {
                     binding: &control.identity,
                     stop_confirmation: stop,
+                    feedback_limit_margin_rad: control.feedback_limit_margin_rad(),
                     policies: control.tracking_policies(),
                     standby,
                 };

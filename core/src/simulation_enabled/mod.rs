@@ -223,6 +223,7 @@ impl<B: Device> Drop for IdleResetReservation<B> {
         gate.operations -= 1;
         if self.verified {
             gate.last_handback = None;
+            gate.resetting.set_handback_authority(None);
             gate.reset_required = false;
             gate.phase = Gate::Free;
         } else {
@@ -827,6 +828,7 @@ impl<B: Device> Core<B> {
                         owner.device = Some(generation);
                         owner.powered_from = linked;
                         gate.last_handback = None;
+                        gate.resetting.set_handback_authority(None);
                         gate.powered_handoff = None;
                         gate.phase = Gate::Opening(owner.clone());
                         generation
