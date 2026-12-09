@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: 2026 mimicverse.ai
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "onboard-robot-control-assembly"
+description = "Internal locomotion profile and policy assembly"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+onboard-robot-control-locomotion = { path = "../locomotion", version = "=0.1.0" }
+onboard-robot-control-runtime = { path = "../runtime", version = "=0.1.0" }
+onboard-robot-control-sdk = { path = "../sdk", version = "=0.1.0" }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "=0.10.9"
+
+[lints]
+workspace = true

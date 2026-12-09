@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: 2026 mimicverse.ai
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "onboard-robot-control-locomotion"
+description = "ONNX locomotion policies for the Onboard Robot Control SDK"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+libloading = "=0.9.1"
+onboard-robot-control-sdk = { path = "../sdk", version = "=0.1.0" }
+ort = { version = "=2.0.0-rc.13", default-features = false, features = ["alternative-backend", "api-26", "std"] }
+prost = "=0.14.6"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "=0.10.9"
+
+[lints]
+workspace = true

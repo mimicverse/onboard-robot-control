@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: 2026 mimicverse.ai
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "onboard-robot-control-core"
+description = "Robot Control reference service for a qualified hardware binding"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+simulation = []
+
+[dependencies]
+libc = "0.2"
+onboard-robot-control-sdk = { path = "../sdk", version = "=0.1.0" }
+onboard-hardware-sdk.workspace = true
+rusqlite = { version = "0.38", features = ["bundled"] }
+rustix = { workspace = true, features = ["net"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

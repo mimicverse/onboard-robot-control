@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: 2026 mimicverse.ai
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "onboard-robot-control-runtime"
+description = "Managed Robot Control host for an assembled body"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+simulation = ["onboard-robot-control-core/simulation"]
+
+[dependencies]
+libc = "0.2"
+onboard-hardware-sdk.workspace = true
+onboard-robot-control-core = { path = "../core", version = "=0.1.0" }
+onboard-robot-control-sdk = { path = "../sdk", version = "=0.1.0" }
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2 = "0.10"
+
+[lints]
+workspace = true

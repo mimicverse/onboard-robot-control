@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: 2026 mimicverse.ai
+# SPDX-License-Identifier: GPL-3.0-only
+/target
+__pycache__/
+simulation/control/target/

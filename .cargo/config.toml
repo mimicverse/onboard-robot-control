@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: 2026 mimicverse.ai
+# SPDX-License-Identifier: GPL-3.0-only
+
+[patch.crates-io]
+onboard-hardware-sdk = { path = "target/inputs/onboard-hardware-sdk" }

@@ -1,0 +1,57 @@
+# SPDX-FileCopyrightText: 2026 mimicverse.ai
+# SPDX-License-Identifier: GPL-3.0-only
+
+name: Robot control
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      sdk_release_tag:
+        description: Onboard release tag supplying onboard-hardware-sdk
+        required: false
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Check hardware-neutral disclosure hygiene
+        run: python3 -B ci/check_disclosure.py --repo .
+      - name: Lint shell scripts
+        run: shellcheck ci/*.sh
+      - name: Fetch the locked Hardware Interface SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ONBOARD_SDK_RELEASE_TAG: ${{ inputs.sdk_release_tag || vars.ONBOARD_SDK_RELEASE_TAG || 'v0.4.0' }}
+        run: |
+          sdk_dir=$(mktemp -d "$RUNNER_TEMP/onboard-sdks.XXXXXX")
+          gh release download --repo mimicverse/onboard --dir "$sdk_dir" \
+            --pattern 'onboard-hardware-sdk-*.crate' -- "$ONBOARD_SDK_RELEASE_TAG"
+          printf 'ONBOARD_SDK_DIR=%s\n' "$sdk_dir" >> "$GITHUB_ENV"
+      - name: Verify Robot Control workspace and packaged crates
+        run: ci/check.sh
+      - name: Install CPython 3.12 development headers and MuJoCo test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3.12-dev python3-pip
+          python3.12 -m pip install --break-system-packages --require-hashes -r simulation/mujoco/requirements-linux-x86_64-cp312.txt
+      - name: Run MuJoCo actuator unit tests
+        run: python3.12 -B -m unittest simulation/mujoco/test_actuator.py
+      - name: Verify Simulation Control formatting, lints, and unit tests
+        env:
+          PYO3_PYTHON: /usr/bin/python3.12
+          CARGO_TARGET_DIR: ${{ runner.temp }}/sim-control-target
+        run: |
+          cargo fmt --manifest-path simulation/control/Cargo.toml --all -- --check
+          cargo clippy --manifest-path simulation/control/Cargo.toml --all-targets --locked -- -D warnings
+          cargo test --manifest-path simulation/control/Cargo.toml --locked

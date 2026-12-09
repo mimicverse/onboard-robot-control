@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: 2026 mimicverse.ai
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "onboard-robot-control-operator"
+description = "Local operator adapter for Onboard Robot Control"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+onboard-robot-control-sdk = { path = "../sdk", version = "=0.1.0" }
+serde_json.workspace = true
+
+[lints]
+workspace = true

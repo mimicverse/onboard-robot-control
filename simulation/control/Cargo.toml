@@ -1,0 +1,35 @@
+# SPDX-FileCopyrightText: 2026 mimicverse.ai
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "onboard-simulation-control"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+license = "GPL-3.0-only"
+publish = false
+repository = "https://github.com/mimicverse/onboard-robot-control"
+
+[workspace]
+resolver = "3"
+
+[dependencies]
+arc-swap = "1.9"
+libc = "0.2"
+onboard-hardware-sdk = { path = "../../target/inputs/onboard-hardware-sdk" }
+onboard-robot-control-assembly = { path = "../../assembly" }
+onboard-robot-control-runtime = { path = "../../runtime", features = ["simulation"] }
+onboard-robot-control-sdk = { path = "../../sdk" }
+parking_lot = "0.12"
+prost = "0.14"
+pyo3 = { version = "=0.30.1", default-features = false }
+rustix = { version = "1", features = ["event", "net", "thread", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
+
+[patch.crates-io]
+onboard-hardware-sdk = { path = "../../target/inputs/onboard-hardware-sdk" }
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

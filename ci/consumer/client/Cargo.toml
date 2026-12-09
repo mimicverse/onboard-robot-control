@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: 2026 mimicverse.ai
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "test-client"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+onboard-robot-control-sdk = { path = "../packages/sdk" }
