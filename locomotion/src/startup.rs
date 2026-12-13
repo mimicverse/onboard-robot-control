@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: 2026 mimicverse.ai
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Startup policy admission (Raised-Arm, Supine, Prone-to-Quadruped) and hardware stall guard.
+//! Startup policy admission (Raised-Arm, Supine, Prone-to-Quadruped).
 
 use crate::ACTIONS;
 use serde::{Deserialize, Serialize};
-use std::{io, time::Duration};
+use std::io;
 
 /// Maximum single-joint deviation from a qualified prone/startup reference pose (rad).
 pub const STARTUP_ENTRY_MAX_RAD: f64 = 0.20;
@@ -13,13 +13,6 @@ pub const STARTUP_ENTRY_MAX_RAD: f64 = 0.20;
 pub const STARTUP_ENTRY_RMS_RAD: f64 = 0.10;
 /// Maximum gravity vector orientation error from a qualified reference pose (deg).
 pub const STARTUP_ENTRY_GRAVITY_DEG: f64 = 10.0;
-
-const STALL_TARGET_ERROR_RAD: f64 = 0.02;
-const STALL_TILT_DEG: f64 = 20.0;
-const STALL_TRACKING_ERROR_RAD: f64 = 0.35;
-const STALL_QUIET_SPEED: f64 = 0.10;
-const STALL_MAX_TICK_GAP: Duration = Duration::from_millis(40);
-const STALL_CONFIRM_DURATION: Duration = Duration::from_secs(1);
 
 /// Supported recovery/startup policy families.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -215,85 +208,6 @@ pub fn evaluate_startup_entry(
         .ok_or_else(|| io::Error::other("startup entry evaluation produced no candidate"))
 }
 
-/// Hardware stall detector for prone/supine/raised-arm startup execution.
-/// Trips if the actor commands its steady final target while the robot remains
-/// tilted (> 20 deg) or tracking-stalled (> 0.35 rad) and stationary for >= 1.0 s.
-#[derive(Clone, Debug, Default)]
-pub struct StartupStallGuard {
-    stalled_elapsed: Duration,
-}
-
-impl StartupStallGuard {
-    pub fn reset(&mut self) {
-        self.stalled_elapsed = Duration::ZERO;
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn observe(
-        &mut self,
-        dt: Duration,
-        ramp_up_active: bool,
-        reached_neutral: bool,
-        held_targets: &[f64; ACTIONS],
-        action_offset: &[f64; ACTIONS],
-        measured_positions: &[f64; ACTIONS],
-        measured_velocities: &[f64; ACTIONS],
-        gyro_rad_per_s: [f64; 3],
-        tilt_deg: f64,
-    ) -> io::Result<Duration> {
-        require_finite_slice(held_targets, "held_targets")?;
-        require_finite_slice(action_offset, "action_offset")?;
-        require_finite_slice(measured_positions, "measured_positions")?;
-        require_finite_slice(measured_velocities, "measured_velocities")?;
-        require_finite_slice(&gyro_rad_per_s, "gyro_rad_per_s")?;
-        if !tilt_deg.is_finite() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "startup tilt_deg must be finite",
-            ));
-        }
-        let target_error = held_targets
-            .iter()
-            .zip(action_offset)
-            .map(|(h, o)| (h - o).abs())
-            .fold(0.0f64, f64::max);
-        let max_tracking = held_targets
-            .iter()
-            .zip(measured_positions)
-            .map(|(h, q)| (h - q).abs())
-            .fold(0.0f64, f64::max);
-        let gyro_norm =
-            (gyro_rad_per_s[0].powi(2) + gyro_rad_per_s[1].powi(2) + gyro_rad_per_s[2].powi(2))
-                .sqrt();
-        let max_vel = measured_velocities
-            .iter()
-            .map(|v| v.abs())
-            .fold(0.0f64, f64::max);
-        let quiet = gyro_norm < STALL_QUIET_SPEED && max_vel < STALL_QUIET_SPEED;
-        let stalled = !ramp_up_active
-            && !reached_neutral
-            && target_error < STALL_TARGET_ERROR_RAD
-            && (tilt_deg > STALL_TILT_DEG || max_tracking > STALL_TRACKING_ERROR_RAD)
-            && quiet;
-
-        if !stalled || dt > STALL_MAX_TICK_GAP {
-            self.stalled_elapsed = Duration::ZERO;
-            return Ok(Duration::ZERO);
-        }
-        self.stalled_elapsed = self.stalled_elapsed.saturating_add(dt);
-        if self.stalled_elapsed >= STALL_CONFIRM_DURATION {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!(
-                    "startup stalled at final target for {:.2}s (tilt={tilt_deg:.1}deg, max_tracking={max_tracking:.3}rad)",
-                    self.stalled_elapsed.as_secs_f64()
-                ),
-            ));
-        }
-        Ok(self.stalled_elapsed)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,104 +266,6 @@ mod tests {
             .unwrap_err()
             .kind(),
             io::ErrorKind::InvalidData
-        );
-    }
-
-    #[test]
-    fn startup_stall_guard_rejects_non_finite_telemetry() {
-        let mut guard = StartupStallGuard::default();
-        let zero = [0.0; ACTIONS];
-        assert_eq!(
-            guard
-                .observe(
-                    Duration::from_millis(20),
-                    false,
-                    false,
-                    &zero,
-                    &zero,
-                    &zero,
-                    &zero,
-                    [0.0; 3],
-                    f64::NAN,
-                )
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidData
-        );
-        let mut nan_vel = zero;
-        nan_vel[3] = f64::INFINITY;
-        assert_eq!(
-            guard
-                .observe(
-                    Duration::from_millis(20),
-                    false,
-                    false,
-                    &zero,
-                    &zero,
-                    &zero,
-                    &nan_vel,
-                    [0.0; 3],
-                    0.0,
-                )
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidData
-        );
-    }
-
-    #[test]
-    fn startup_stall_guard_trips_after_one_second_and_resets_on_gap() {
-        let mut guard = StartupStallGuard::default();
-        let target = [0.0; ACTIONS];
-        let measured = [0.4; ACTIONS];
-        let vel = [0.0; ACTIONS];
-        for _ in 0..49 {
-            let elapsed = guard
-                .observe(
-                    Duration::from_millis(20),
-                    false,
-                    false,
-                    &target,
-                    &target,
-                    &measured,
-                    &vel,
-                    [0.0; 3],
-                    25.0,
-                )
-                .unwrap();
-            assert!(elapsed < Duration::from_secs(1));
-        }
-        let err = guard
-            .observe(
-                Duration::from_millis(20),
-                false,
-                false,
-                &target,
-                &target,
-                &measured,
-                &vel,
-                [0.0; 3],
-                25.0,
-            )
-            .unwrap_err();
-        assert!(err.to_string().contains("startup stalled"));
-
-        // Scheduling gap (> 40 ms) resets stall timer cleanly.
-        assert_eq!(
-            guard
-                .observe(
-                    Duration::from_millis(60),
-                    false,
-                    false,
-                    &target,
-                    &target,
-                    &measured,
-                    &vel,
-                    [0.0; 3],
-                    25.0,
-                )
-                .unwrap(),
-            Duration::ZERO
         );
     }
 }

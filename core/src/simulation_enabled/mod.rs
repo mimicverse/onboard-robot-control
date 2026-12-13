@@ -54,11 +54,6 @@ pub struct SimulationObservationCallbacks {
 pub type SimulationObservations = Arc<RwLock<Option<SimulationObservationCallbacks>>>;
 
 impl<B: Device> crate::BodyOptions<B> {
-    pub fn with_dynamics(mut self, dynamics: impl BodyDynamics<B>) -> Self {
-        self.dynamics = DynamicsSlot::some(Box::new(dynamics));
-        self
-    }
-
     pub fn with_dynamics_boxed(mut self, dynamics: Box<dyn BodyDynamics<B>>) -> Self {
         self.dynamics = DynamicsSlot::some(dynamics);
         self

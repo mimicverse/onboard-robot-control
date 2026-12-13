@@ -134,14 +134,6 @@ where
     G::Fence: 'static,
 {
     /// Install an already verified device identity. The backend only negotiates on Acquire.
-    pub fn open_gimbal(
-        binding: crate::RunBinding,
-        record_path: &Path,
-        prepare: impl FnOnce() -> io::Result<G>,
-    ) -> io::Result<Arc<Self>> {
-        Self::open_gimbal_with_body(binding, record_path, || Ok((prepare()?, None)))
-    }
-
     pub fn open_gimbal_with_body(
         binding: crate::RunBinding,
         record_path: &Path,

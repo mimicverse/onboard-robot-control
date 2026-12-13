@@ -27,7 +27,7 @@ After a binding change, Skill Runtime can reconnect with the original execution,
 | Caller | Interface and authority |
 | --- | --- |
 | A local controller | `Client::call` submits Acquire, Submit, Query and Release on one authenticated connection. Operation numbers are scoped by the configured source identity and operation kind. |
-| Assembly | The managed `RuntimeHost::run_body` and `run_gimbal` call `Core::open_body` and `Core::open_gimbal` respectively. Body startup checks configured joints against the actual body and narrows hardware limits. Assembly supplies permissions, the policy factory, and timing budgets. The reference Core takes its stop and fence capability from the packaged body. |
+| Assembly | The managed `RuntimeHost::run_body` and `run_gimbal_with_body` call `Core::open_body` and `Core::open_gimbal_with_body` respectively. Body startup checks configured joints against the actual body and narrows hardware limits. Assembly supplies permissions, the policy factory, and timing budgets. The reference Core takes its stop and fence capability from the packaged body. |
 | Core | The active grant fences ordinary writes. SQLite records original requests and outcomes. Before device submission it records the device generation and request number. The selected device driver owns the physical writer and its per-axis receipts. |
 | Motion policy (real-time loop) | `ControlPolicy::evaluate` receives a qualified batch and returns candidate joint positions. Core checks scope, limits, generation and cutoff before submitting with the original transaction and deadline. |
 
