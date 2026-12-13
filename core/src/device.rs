@@ -24,7 +24,7 @@ use std::{
     io,
     num::NonZeroUsize,
     sync::{
-        Arc, TryLockError,
+        Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -88,6 +88,20 @@ pub struct Acquired {
     pub(super) qualification_error: Option<&'static str>,
 }
 
+/// How device protection fences an active generation and verifies torque-off.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StopMode {
+    /// Normal close, expiration, or preemption of a known generation.
+    Normal,
+    /// Explicit authorized release/recovery (allows gimbal re-negotiation and
+    /// simulation post-fence recovery reads).
+    Recover,
+    /// Crash recovery of a grant with an interrupted powered handoff: fences all
+    /// bound joints via `revoke_all` and probes `candidate_successor` if `retag()`
+    /// already advanced the writer generation before SQLite committed.
+    InterruptedHandoff { candidate_successor: Option<u64> },
+}
+
 /// Device-specific operations under the shared control grant and ledger.
 pub trait Device: Sized + Send + 'static {
     type Revocation: Send + Sync;
@@ -133,7 +147,7 @@ pub trait Device: Sized + Send + 'static {
         owner: &Owner,
         end: Instant,
         fenced: &mut bool,
-        recover: bool,
+        mode: StopMode,
     ) -> io::Result<&'static str>;
 }
 
@@ -145,23 +159,8 @@ pub(super) fn prepare_body<'a, B: Device>(
 ) -> io::Result<(Vec<Tracking>, Option<BodyFrame<'a>>)> {
     let mode = &core.binding.config.modes[owner.mode];
     let powered = powered_state.is_some();
-    let mut prepared = Vec::new();
-    if let Some(scheduler) = &owner.scheduler {
-        let mut workers = core.policy_workers.lock().unwrap();
-        if workers.iter().any(|thread| !thread.is_finished()) {
-            return Err(invalid("previous policy still owns the computation slot"));
-        }
-        workers.clear();
-        let (tracking, thread) = Tracking::prepare(
-            mode.tracking().unwrap(),
-            &core.joints,
-            &owner.scope,
-            scheduler,
-            powered_state,
-        )?;
-        workers.push(thread);
-        prepared.push(tracking);
-    }
+    // Qualify hardware feedback and entry conditions before spawning the policy
+    // worker so rejected entries never hold the computation slot or leak threads.
     let batch = read()?;
     core.binding.config.body().samples(
         &core.joints,
@@ -188,6 +187,33 @@ pub(super) fn prepare_body<'a, B: Device>(
         })
         .transpose()?;
     crate::policy::qualify_entry(mode, &core.joints, &owner.scope, &batch, body.as_ref())?;
+    let mut prepared = Vec::new();
+    if let Some(scheduler) = &owner.scheduler {
+        let mut workers = core.policy_workers.lock().unwrap();
+        let mut index = 0;
+        while index < workers.len() {
+            if workers[index].is_finished() {
+                let _ = workers.swap_remove(index).join();
+            } else {
+                index += 1;
+            }
+        }
+        // Powered handoff keeps the paused predecessor worker alive until physical
+        // retag commits so pre-retag qualification failures roll back without cutting torque.
+        let max_existing = usize::from(powered);
+        if workers.len() > max_existing {
+            return Err(invalid("previous policy still owns the computation slot"));
+        }
+        let (tracking, thread) = Tracking::prepare(
+            mode.tracking().unwrap(),
+            &core.joints,
+            &owner.scope,
+            scheduler,
+            powered_state,
+        )?;
+        workers.push(thread);
+        prepared.push(tracking);
+    }
     Ok((prepared, body))
 }
 
@@ -306,16 +332,34 @@ impl<B: JointControl + Send + 'static> Device for B {
         owner: &Owner,
         end: Instant,
         fenced: &mut bool,
-        recover: bool,
+        mode: StopMode,
     ) -> io::Result<&'static str> {
-        let requirement = if recover && *fenced && core.body_cancel_reset.is_configured() {
+        let requirement = if matches!(mode, StopMode::Recover)
+            && *fenced
+            && core.body_cancel_reset.is_configured()
+        {
             FeedbackRequirement::RecoveringSimulationStop
         } else {
             FeedbackRequirement::Settling
         };
+        let full_body = matches!(mode, StopMode::InterruptedHandoff { .. });
         if !*fenced {
-            core.revoke
-                .revoke(hw::Generation(owner.device.unwrap()), end)?;
+            let generation = owner.device.unwrap();
+            match mode {
+                StopMode::InterruptedHandoff {
+                    candidate_successor,
+                } => match core.revoke.revoke_all(hw::Generation(generation), end) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                        let next = candidate_successor.ok_or(error)?;
+                        core.revoke.revoke_all(hw::Generation(next), end)?;
+                    }
+                    Err(error) => return Err(error),
+                },
+                StopMode::Normal | StopMode::Recover => {
+                    core.revoke.revoke(hw::Generation(generation), end)?;
+                }
+            }
             *fenced = true;
         }
         if let Some(expiration) = &owner.expiration {
@@ -333,24 +377,11 @@ impl<B: JointControl + Send + 'static> Device for B {
             }
             let read_end = core.protection_end(waiting_since)?.min(end);
             let (start, batch, time) = {
-                let mut body = loop {
-                    match core.ordinary.try_lock() {
-                        Ok(body) => break body,
-                        Err(TryLockError::WouldBlock) => {
-                            let remaining = read_end.saturating_duration_since(Instant::now());
-                            if remaining.is_zero() {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::TimedOut,
-                                    "Body stop deadline expired waiting for the device owner",
-                                ));
-                            }
-                            std::thread::sleep(remaining.min(Duration::from_millis(1)));
-                        }
-                        Err(TryLockError::Poisoned(_)) => {
-                            return Err(io::Error::other("Body device owner failed"));
-                        }
-                    }
-                };
+                let mut body = core.lock_ordinary_until(
+                    read_end,
+                    "Body stop deadline expired waiting for the device owner",
+                    "Body device owner failed",
+                )?;
                 // The stop reader must supply a fresh batch after it gets the owner.
                 let start = Instant::now();
                 if start >= read_end {
@@ -362,13 +393,14 @@ impl<B: JointControl + Send + 'static> Device for B {
             if read_end < end && Instant::now() > read_end {
                 return Err(io::ErrorKind::TimedOut.into());
             }
+            let in_scope = |id| full_body || owner.scope.covers(id);
             let unsettled = match binding.samples(
                 &core.joints,
                 &batch,
                 synchronized,
                 Some(start),
                 requirement,
-                |id| owner.scope.covers(id),
+                in_scope,
             ) {
                 Ok(()) => None,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => Some(error),
@@ -377,7 +409,7 @@ impl<B: JointControl + Send + 'static> Device for B {
             let mut samples = batch
                 .samples
                 .iter()
-                .filter(|(id, _)| owner.scope.covers(*id))
+                .filter(|(id, _)| in_scope(*id))
                 .filter_map(|(_, sample)| sample.as_ref().ok());
             let first = samples
                 .next()
@@ -400,7 +432,11 @@ impl<B: JointControl + Send + 'static> Device for B {
                 unsettled.is_none(),
                 binding.stop_confirmation,
             )? {
-                return Ok("generation closed with continuous qualified torque-off feedback");
+                return Ok(if full_body {
+                    "interrupted powered handoff fenced with continuous qualified torque-off feedback"
+                } else {
+                    "generation closed with continuous qualified torque-off feedback"
+                });
             }
             // Keep the original read cadence and leave a complete read window.
             let span = binding.max_sample_span;

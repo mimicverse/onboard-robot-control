@@ -247,6 +247,8 @@ pub enum WaitCondition {
     TransitionFinished,
     /// The original Acquire's confirmed handback or denial.
     Handback,
+    /// The original Acquire's settled outcome (granted, transferred, closed, or denied).
+    AcquireSettled,
 }
 
 /// Client request framed over the local Robot Control Unix socket.
@@ -276,7 +278,7 @@ pub enum Request {
         resources: Vec<String>,
         until: BootTime,
     },
-    /// Prepare and acquire the successor of the named powered MuJoCo writer.
+    /// Prepare and acquire the successor of the named powered locomotion writer.
     AcquireManualLocomotionHandoff {
         number: u64,
         binding: String,
@@ -692,6 +694,8 @@ pub struct BodyFeedbackSample {
     pub valid_until: BootTime,
     pub angular_velocity_rad_per_s: [f64; 3],
     pub projected_gravity: [f64; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orientation_wxyz: Option<[f64; 4]>,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -728,7 +732,17 @@ pub enum JointObservation {
         position_rad: Option<f64>,
         velocity_rad_per_s: Option<f64>,
         torque_enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        torque_verified_at: Option<BootTime>,
         alarm: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        current_a: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voltage_v: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        temperature_c: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status_flags: Option<u32>,
     },
     Fault {
         kind: String,

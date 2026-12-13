@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{
-    body::BodyFrame, device::Acquired, policy::Tracking, simulation::PoweredHandoffContext,
+    actuation::PoweredHandoffContext, body::BodyFrame, device::Acquired, policy::Tracking,
 };
 
 pub(crate) struct PreparedAcquisition {
@@ -84,7 +84,7 @@ impl<B: Device> Core<B> {
             None => return self.application_outcome(&source.identity, grant),
         };
         if let Some((predecessor, started)) = predecessor {
-            let protection = self.protect(&predecessor, false, started, false);
+            let protection = self.protect(&predecessor, false, started, StopMode::Normal);
             let settled = self.settle_protection(&predecessor, protection, None);
             if !self.continue_takeover(&prepared.owner, settled)? {
                 return self.deny_application(
@@ -100,17 +100,47 @@ impl<B: Device> Core<B> {
         }
 
         let mut admission_end = prepared.end;
+        let mut handoff_mutated = false;
+        // Let any single already-started predecessor cycle finish its device I/O cleanly
+        // before locking `ordinary`, preventing AB-BA deadlock with `submit()`.
+        let wait_result = if let Some(prior) = &powered_previous {
+            let original_end = prior
+                .authorized_until()
+                .and_then(|time| self.instant_at(time))
+                .unwrap_or(prepared.end);
+            let startup_end = self.binding.config.modes[prepared.owner.mode]
+                .tracking()
+                .map(|tracking| Instant::now() + tracking.startup_timeout)
+                .unwrap_or(prepared.end);
+            let wait_end = prepared.end.min(original_end).min(startup_end);
+            prior
+                .expiration
+                .as_ref()
+                .unwrap()
+                .wait_for_device(wait_end)
+                .map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("Powered handoff predecessor device return: {error}"),
+                    )
+                })
+        } else {
+            Ok(())
+        };
         let mut ordinary = self.ordinary.lock().unwrap();
         let handoff = powered_previous
             .as_ref()
             .map(|prior| PoweredHandoffContext::new(prior, linked));
-        let device = self.acquire_device(
-            &mut ordinary,
-            &mut prepared,
-            connection,
-            handoff.as_ref(),
-            &mut admission_end,
-        );
+        let device = wait_result.and_then(|()| {
+            self.acquire_device(
+                &mut ordinary,
+                &mut prepared,
+                connection,
+                handoff.as_ref(),
+                &mut admission_end,
+                &mut handoff_mutated,
+            )
+        });
         let gate = self.gate.lock().unwrap();
         match device {
             Err(error) => self.handle_acquire_failure(
@@ -119,6 +149,7 @@ impl<B: Device> Core<B> {
                 source,
                 prepared.owner,
                 powered_previous.as_ref(),
+                handoff_mutated,
                 error,
             ),
             Ok(acquired) => self.commit_admitted_grant(
@@ -168,7 +199,6 @@ impl<B: Device> Core<B> {
             }
             let tracking = config.modes[mode_index]
                 .tracking()
-                .filter(|mode| mode.period == Duration::from_millis(20))
                 .filter(|mode| {
                     matches!(
                         &mode.policy.input,
@@ -206,6 +236,7 @@ impl<B: Device> Core<B> {
             grant,
             powered_from: None,
             source: source.identity.clone(),
+            principal: Some(source.principal),
             device: None,
             fence: None,
             opening_failure: None,
@@ -217,6 +248,7 @@ impl<B: Device> Core<B> {
             expiration: None,
             teaching_window: None,
             stop_check: Arc::default(),
+            recovery_stop: None,
             scheduler,
         };
         let peer = matches!(self.binding.config.device, DeviceBinding::Body(_))
@@ -244,6 +276,7 @@ impl<B: Device> Core<B> {
         connection: Connection<'_>,
         handoff: Option<&PoweredHandoffContext<'_>>,
         admission_end: &mut Instant,
+        handoff_mutated: &mut bool,
     ) -> io::Result<PreparedDevice<'a>> {
         let end = prepared.end;
         if Instant::now() >= end {
@@ -262,6 +295,7 @@ impl<B: Device> Core<B> {
                 handoff,
                 connection,
                 admission_end,
+                handoff_mutated,
             );
         }
 
@@ -274,15 +308,13 @@ impl<B: Device> Core<B> {
             return Err(invalid("application withdrawn before device acquisition"));
         }
         drop(opening);
-        let tracking_mode = self.binding.config.modes[owner.mode]
-            .tracking()
-            .map(|_| prepared.mode.as_str());
-        self.body_dynamics
-            .select_mode(ordinary, tracking_mode, end)?;
+        self.body_actuation
+            .select_mode(ordinary, Some(prepared.mode.as_str()), end)?;
         let acquired = B::acquire(self, ordinary, owner, end)?;
         Ok((acquired, prepared_tracking, body))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_acquire_failure(
         self: &Arc<Self>,
         mut gate: MutexGuard<'_, GateState>,
@@ -290,6 +322,7 @@ impl<B: Device> Core<B> {
         source: &SessionSource,
         owner: Owner,
         powered_previous: Option<&Owner>,
+        handoff_mutated: bool,
         error: io::Error,
     ) -> io::Result<Outcome> {
         let grant = owner.grant;
@@ -298,7 +331,7 @@ impl<B: Device> Core<B> {
                 // The physical transfer already happened. Keep its owner and
                 // stop evidence until the original WAL transaction can finish.
                 gate.close_admission();
-                gate.reset_required = true;
+                gate.reset_required = self.body_cancel_reset.is_configured();
                 let protect = matches!(&gate.phase, Gate::Opening(current) if current.same_generation(&owner));
                 if protect {
                     self.close_gate(&mut gate.phase, &owner, None, false);
@@ -306,7 +339,14 @@ impl<B: Device> Core<B> {
                 drop(gate);
                 drop(ordinary);
                 let mut protection = if protect {
-                    self.protect(&owner, false, Instant::now(), false)
+                    self.protect(
+                        &owner,
+                        false,
+                        Instant::now(),
+                        StopMode::InterruptedHandoff {
+                            candidate_successor: None,
+                        },
+                    )
                 } else {
                     Protection::pending()
                 };
@@ -324,7 +364,10 @@ impl<B: Device> Core<B> {
             }
             drop(gate);
             drop(ordinary);
-            self.abandon_powered_handoff(prior, grant)?;
+            if let Err(abandon_error) = self.abandon_powered_handoff(prior, grant, !handoff_mutated)
+            {
+                eprintln!("powered handoff predecessor settlement failed: {abandon_error}");
+            }
             return self.deny_application(&source.identity, grant, error);
         }
         let result = if matches!(&gate.phase, Gate::Closing { .. }) {
@@ -413,7 +456,7 @@ impl<B: Device> Core<B> {
             self.close_gate(&mut gate.phase, &owner, None, false);
             drop(gate);
             drop(ordinary);
-            let protection = self.protect(&owner, false, started, false);
+            let protection = self.protect(&owner, false, started, StopMode::Normal);
             return self.settle_protection(&owner, protection, None);
         }
         owner.expiration = Some(Arc::clone(&expiration));
@@ -444,12 +487,13 @@ impl<B: Device> Core<B> {
         if track_slots {
             self.record.begin_slots(grant);
         }
-        let mut gate = self.gate.lock().unwrap();
-        if !published
-            || !gate.admitting
-            || !matches!(&gate.phase, Gate::Opening(o) if o.grant == grant)
-        {
+        let gate = self.gate.lock().unwrap();
+        let still_opening = matches!(&gate.phase, Gate::Opening(o) if o.grant == grant);
+        if !published || !gate.admitting || !still_opening {
             drop(gate);
+            if still_opening {
+                let _ = self.close(&owner, None);
+            }
             if track_slots {
                 self.record.finish_slots(grant, false);
             }
@@ -462,6 +506,7 @@ impl<B: Device> Core<B> {
                 _ => Outcome::Pending,
             });
         }
+        let mut gate = gate;
         let first = self.binding.config.modes[owner.mode]
             .teaching()
             .is_some()
@@ -533,6 +578,9 @@ impl<B: Device> Core<B> {
         }
         if gate.reset_reserved {
             return Err(invalid("simulation cancellation owns the physical scope"));
+        }
+        if gate.powered_handoff.is_some() {
+            return Err(invalid("powered handoff owns the physical scope"));
         }
         let now = Instant::now();
         if end <= now {

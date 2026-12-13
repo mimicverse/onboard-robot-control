@@ -3,7 +3,7 @@ SPDX-FileCopyrightText: 2026 mimicverse.ai
 SPDX-License-Identifier: GPL-3.0-only
 -->
 
-# Walk model contract
+# Locomotion model contract
 
 A Walk policy evaluates 78 float32 inputs. They contain measured body angular
 velocity, projected gravity, joint feedback, action history and the commanded
@@ -35,16 +35,17 @@ Use the manifest’s comma-delimited order for `observation_names`, `joint_pos_n
 
 Supply finite `default_joint_pos` and `action_offset` vectors and a nonzero finite `action_scale` in action order. A scalar scale applies to all joints. For each observation:
 
-1. Subtract HOME from the measured positions in model position order. For the first sample use current measured velocity and zero raw actions.
-2. On subsequent samples use the previous measured velocity and the last confirmed raw actions. A discontinuity invalidates the candidate.
+1. Subtract HOME from the measured positions in model position order. For the first sample use current measured velocity and zero raw actions (or the entry pose action for transitions).
+2. On subsequent samples use the last confirmed raw actions. By default each sample uses the current measured joint velocity and body inertial reading; when `delay_joint_velocity_one_tick` or `delay_actor_body_one_tick` is enabled on the policy, the actor receives the previous tick's measured joint velocity or body inertial reading respectively while protection checks continue using live feedback. A discontinuity invalidates the candidate.
 3. Convert each raw output to a target with `raw * action_scale + action_offset`. Apply any named `position_target_limits_rad` and return the targets in body order. Core enforces the physical limits, deadline and grant separately.
 
 ### Bind the policy to a body
 
 Onboard passes `Joint` mappings in the calibrated body feedback order and selects
 `LocomotionReference::Walk` through the managed Runtime. Its policy state factory calls
-`LocomotionPolicy::new_state` for each activation, with `OBSERVATIONS` snapshot words,
-`ACTIONS` action words and one worker and one output slot. The body sampler
+`LocomotionPolicy::new_state` for each activation, allocating `OBSERVATIONS` base snapshot words
+(plus optional home-ramp and terminal-completion state words when configured),
+`ACTIONS` action words, and one worker and one output slot. The body sampler
 supplies calibrated angular velocity and projected unit gravity. Model and
 binding changes require a new assembled mode after the current grant has
 settled and handed back. The same policy library loads another compatible
@@ -107,7 +108,8 @@ Set `ENTRY` to the approved initial posture window JSON. It binds
 `angular_speed_rad_per_s`. The qualified model's HOME supplies the joint centre.
 
 ```sh
-ci/prepare.sh --all
+export ONBOARD_SDK_DIR=/absolute/path/to/release-sdks
+ci/prepare.sh
 cargo run --locked -p onboard-robot-control-locomotion --example locomotion-artifact -- \
   "$ORT" ./export/model.onnx "$JOINTS" "$THREADS" export "$MODEL_VERSION" \
   > ./export/manifest.json
@@ -207,7 +209,7 @@ confirmed motion transaction. Query the Acquire itself for grant and handback
 state. Use measured feedback to check the physical pose.
 
 In the Web Console, **Cancel** requests `CancelLocomotion(grant)` with a new Release number.
-In Native MuJoCo, Control fences the original writer, restores the world's
+In MuJoCo simulation, Control fences the original writer, restores the world's
 initial pose and verifies the reset before confirming the cancellation
 receipt. Automatic protection and ordinary Release use stopped-feedback
 handback. See the [managed runtime contract](managed-runtime.md#manual-locomotion).
@@ -230,19 +232,16 @@ uses the stable transition ID in [M3.2 inputs](locomotion-inputs.md).
 Supply positive
 `entry_joint_error_rad`, `entry_gravity_error_rad`,
 `entry_angular_speed_rad_per_s`, `tracking_gravity_error_rad`, and
-`tracking_angular_speed_rad_per_s` from the target assembly. The two speed
-limits apply to the magnitude of the measured body angular velocity.
-An assembly can explicitly set `active_motion_angular_speed` to `"finite"`
-when its qualified moving phase uses orientation protection with finite angular
-velocity feedback.
-
-The model's verified settle and movement times define the
-start and end of that phase. The numeric entry and tracking limits still apply
-at entry, during settle, and from the first terminal slot onward. The configured
-tracking gravity limit applies throughout tracking.
+`tracking_angular_speed_rad_per_s` from the target assembly. The loader also
+requires `0 < entry_gravity_error_rad <= tracking_gravity_error_rad < π` and
+`0 < entry_angular_speed_rad_per_s <= tracking_angular_speed_rad_per_s`.
+The two speed limits apply to the magnitude of the measured body angular velocity.
+The numeric entry limits apply at entry, and the numeric tracking gravity and
+angular speed limits apply throughout tracking without phase exemptions.
 
 ```sh
-ci/prepare.sh --all
+export ONBOARD_SDK_DIR=/absolute/path/to/release-sdks
+ci/prepare.sh
 cargo run --locked -p onboard-robot-control-locomotion --example locomotion-artifact -- \
   "$ORT" "$ONNX" "$JOINTS" "$THREADS" export-transition "$REVISION" "$POSTURE" \
   > manifest.json

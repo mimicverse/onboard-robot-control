@@ -94,8 +94,9 @@ Each reader has a bounded queue. The producer queues references to measured batc
 
 The managed host (`onboard-robot-control-runtime`) accepts an Onboard Profile
 and owns a Body or gimbal binding and its SQLite control ledger across Skill
-Runtime process exits. It exposes `check-config`, `serve`, `check-policy`,
-`describe-policy`, and `query-mode`. See the
+Runtime process exits. It exposes `serve`, `check-config`, `status`, `drain`,
+and `revoke-observation` (while `onboard-simulation-control` adds `check-world`,
+`check-policy`, and `describe-policy`). See the
 [managed runtime contract](docs/managed-runtime.md).
 
 Motion evidence qualification against a locked Skill Library and verification
@@ -121,9 +122,9 @@ directory that contains the library.
 
 ```sh
 ci/prepare.sh
-CONTROL_SDK="$ONBOARD_SDK_DIR/onboard-robot-control-sdk-0.2.0.crate"
+CONTROL_SDK="$ONBOARD_SDK_DIR/onboard-robot-control-sdk-0.3.0.crate"
 cargo fetch --locked --target x86_64-unknown-linux-gnu --manifest-path simulation/control/Cargo.toml
-python3 ci/build_simulation.py --python "$CPYTHON" --control-sdk "$CONTROL_SDK" \
+"$CPYTHON" -B ci/build_simulation.py --python "$CPYTHON" --control-sdk "$CONTROL_SDK" \
   --wheelhouse "$WHEELHOUSE" --target-dir "$CARGO_TARGET" --destination "$OUTPUT"
 (cd "$OUTPUT" && sha256sum --check SHA256SUMS)
 ```
@@ -139,7 +140,7 @@ profiles, and the CPython library at launch.
 
 The embedded interpreter uses the CPython standard library and the explicit
 `PYTHONPATH` set by the launcher. It skips automatic system and user
-`site-packages` discovery. To invoke Native directly from a source checkout,
+`site-packages` discovery. To invoke `onboard-simulation-control` directly from a source checkout,
 include the checkout root and the locked development environment's package
 directory in `PYTHONPATH`.
 
@@ -148,9 +149,12 @@ directory in `PYTHONPATH`.
 ## Component checks
 
 Use a clean Linux checkout with the toolchain in `rust-toolchain.toml` and
-Python 3.12+. Run the component checks from the repository root.
+Python 3.12+. Set `ONBOARD_SDK_DIR` to the absolute directory containing the
+checksum-verified Hardware Interface SDK `.crate` archive, then run the
+component checks from the repository root.
 
 ```sh
+export ONBOARD_SDK_DIR=/absolute/path/to/release-sdks
 ci/check.sh
 ```
 
@@ -162,7 +166,7 @@ A successful check replaces both generated directories.
 
 The client and teaching policy depend only on the packaged Robot Control SDK.
 The test assembly links the packaged Core, managed host, Teaching, Locomotion,
-and Operator crates against an in-memory `BodyControl` backend over real Unix
+and Operator crates against an in-memory `joint::Control` backend over real Unix
 sockets, exercising discrete and tracking modes, hold/enable, limit checks,
 idempotent replay, conflict detection, and confirmed handback.
 
@@ -282,7 +286,7 @@ See the [locomotion model contract](docs/locomotion-model.md) and
 
 Core and the managed host consume the Hardware Interface SDK from
 [`inputs/hardware-sdk.sha256`](inputs/hardware-sdk.sha256). Each concrete
-backend implements `BodyControl` or `gimbal::Control` from that SDK and
+backend implements `joint::Control` or `gimbal::Control` from that SDK and
 qualifies the configured limits for its device.
 
 Each Body driver has a bounded receipt capacity. Continuous control retires

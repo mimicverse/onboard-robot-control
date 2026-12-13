@@ -15,12 +15,13 @@ fn original_withdrawal_aborts_only_the_reserved_successor() {
     let mut gate = authority.lock().unwrap();
     let predecessor = gate.phase.owner().unwrap().grant;
     let successor = predecessor + 1;
-    gate.powered_handoff = Some((predecessor, successor));
+    gate.powered_handoff = Some(PoweredHandoffReservation::new(predecessor, successor));
     assert!(gate.withdraw_unclaimed(successor + 1));
     assert!(!gate.withdraw_unclaimed(predecessor));
-    assert_eq!(gate.powered_handoff, Some((predecessor, successor)));
+    assert!(gate.powered_handoff_active(predecessor, successor));
     assert!(gate.withdraw_unclaimed(successor));
-    assert_eq!(gate.powered_handoff, None);
+    assert!(!gate.powered_handoff_active(predecessor, successor));
+    assert!(gate.powered_handoff.is_some());
     assert_eq!(gate.phase.owner().unwrap().grant, predecessor);
 }
 
@@ -66,6 +67,7 @@ fn authority() -> Mutex<GateState> {
         powered_from: None,
         grant: 1,
         source: "test".into(),
+        principal: None,
         device: Some(GENERATION),
         fence: None,
         opening_failure: None,
@@ -78,6 +80,7 @@ fn authority() -> Mutex<GateState> {
         expiration: None,
         teaching_window: None,
         stop_check: Arc::default(),
+        recovery_stop: None,
     });
     Mutex::new(gate)
 }
@@ -169,6 +172,7 @@ fn body_qualification_is_held_until_the_admission_guard_drops() {
             .publish(Some(api::BodyObservation {
                 angular_velocity_rad_per_s: [0.0; 3],
                 projected_gravity: [0.0, 0.0, -1.0],
+                orientation_wxyz: None,
                 first_observed: now,
                 last_observed: now,
             }))

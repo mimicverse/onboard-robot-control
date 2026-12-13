@@ -6,12 +6,13 @@ use crate::{
     observation::Feed,
     operation_wait::{QueryLock, Readback, Waiters},
 };
+#[cfg(all(test, feature = "simulation"))]
+use onboard_robot_control_sdk::BootTime;
 use onboard_robot_control_sdk::{
-    BootTime, Command, Operation, OperationKind, Outcome, ReleaseTarget, Request,
-    SimulationResetOutcome, WalkGrid,
+    Command, Operation, OperationKind, Outcome, ReleaseTarget, Request, SimulationResetOutcome,
+    WalkGrid,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use serde::Deserialize;
 use std::{
     collections::BTreeSet,
     fs::{File, OpenOptions},
@@ -94,55 +95,7 @@ struct StoredOperation {
 }
 
 const RESET_INTERRUPTED: &str = "original simulation reset was not confirmed before restart";
-
-#[derive(Deserialize)]
-enum RetiredAcquisition {
-    AcquireLocomotion {
-        number: u64,
-        binding: String,
-        modes: Vec<String>,
-        resources: Vec<String>,
-        until: BootTime,
-    },
-}
-
-fn decode_grant_request(bytes: &[u8]) -> io::Result<Request> {
-    let error = match serde_json::from_slice(bytes) {
-        Ok(request) => return Ok(request),
-        Err(error) => error,
-    };
-    // A durable grant from the retired sequence can still need same-scope
-    // protection. Only ledger reads recover its original admission fields.
-    let RetiredAcquisition::AcquireLocomotion {
-        number,
-        binding,
-        modes,
-        resources,
-        until,
-    } = serde_json::from_slice(bytes).map_err(|_| error)?;
-    let mode = modes
-        .into_iter()
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "recorded grant has no mode"))?;
-    Ok(Request::Acquire {
-        number,
-        binding,
-        mode,
-        resources,
-        until,
-    })
-}
-
-#[cfg(test)]
-#[test]
-fn retired_sequence_is_readable_from_the_ledger_only() {
-    let bytes = br#"{"AcquireLocomotion":{"number":3,"binding":"fixture","modes":["walk","descent","crawl","rise"],"resources":["hip","knee"],"until":{"boot":"boot","ns":20}}}"#;
-    assert!(serde_json::from_slice::<Request>(bytes).is_err());
-    assert!(matches!(decode_grant_request(bytes), Ok(Request::Acquire {
-        number: 3, binding, mode, resources, until,
-    }) if binding == "fixture" && mode == "walk" && resources == ["hip", "knee"]
-        && until == (BootTime { boot: "boot".into(), ns: 20 })));
-}
+const HANDOFF_INTERRUPTED: &str = "interrupted during powered handoff recovery";
 
 fn operation(db: &Connection, source: &str, op: Operation) -> io::Result<Option<StoredOperation>> {
     db.query_row(
@@ -252,14 +205,63 @@ impl Record {
                 "CREATE INDEX IF NOT EXISTS {PENDING_RELEASE_INDEX} ON operations(source,number) WHERE {filter}"
             ))
             .map_err(io::Error::other)?;
-            db.execute(
-                "UPDATE operations SET outcome=? WHERE kind IN ('acquire','submit') AND occupies=0 AND outcome=?",
-                params![
-                    serde_json::to_vec(&Outcome::Denied("interrupted before dispatch".into()))?,
-                    pending
-                ],
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(io::Error::other)?;
+            let occupied_ids: BTreeSet<u64> = {
+                let mut stmt = tx
+                    .prepare("SELECT id FROM operations WHERE occupies=1")
+                    .map_err(io::Error::other)?;
+                let rows = stmt
+                    .query_map([], |row| row.get::<_, i64>(0))
+                    .map_err(io::Error::other)?;
+                let mut ids = BTreeSet::new();
+                for row in rows {
+                    ids.insert(
+                        u64::try_from(row.map_err(io::Error::other)?).map_err(io::Error::other)?,
+                    );
+                }
+                ids
+            };
+            let pending_acquires: Vec<(i64, Vec<u8>)> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT id, request FROM operations WHERE kind='acquire' AND occupies=0 AND outcome=?",
+                    )
+                    .map_err(io::Error::other)?;
+                let rows = stmt
+                    .query_map(params![&pending], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+                    })
+                    .map_err(io::Error::other)?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(io::Error::other)?
+            };
+            let interrupted_before_dispatch =
+                serde_json::to_vec(&Outcome::Denied("interrupted before dispatch".into()))?;
+            let interrupted_handoff =
+                serde_json::to_vec(&Outcome::Denied(HANDOFF_INTERRUPTED.into()))?;
+            for (id, bytes) in pending_acquires {
+                let outcome = match serde_json::from_slice::<Request>(&bytes) {
+                    Ok(Request::AcquireManualLocomotionHandoff { predecessor, .. })
+                        if occupied_ids.contains(&predecessor.grant) =>
+                    {
+                        &interrupted_handoff
+                    }
+                    _ => &interrupted_before_dispatch,
+                };
+                tx.execute(
+                    "UPDATE operations SET outcome=? WHERE id=? AND occupies=0 AND outcome=?",
+                    params![outcome, id, &pending],
+                )
+                .map_err(io::Error::other)?;
+            }
+            tx.execute(
+                "UPDATE operations SET outcome=? WHERE kind='submit' AND occupies=0 AND outcome=?",
+                params![&interrupted_before_dispatch, &pending],
             )
             .map_err(io::Error::other)?;
+            tx.commit().map_err(io::Error::other)?;
         }
         let cancel_resets = matches!(
             purpose,
@@ -339,7 +341,7 @@ impl Record {
                 id: u64::try_from(row.get::<_, i64>(0).map_err(io::Error::other)?)
                     .map_err(io::Error::other)?,
                 source: row.get(1).map_err(io::Error::other)?,
-                request: decode_grant_request(
+                request: serde_json::from_slice(
                     &row.get::<_, Vec<u8>>(2).map_err(io::Error::other)?,
                 )?,
                 outcome: serde_json::from_slice(
@@ -690,7 +692,7 @@ impl Record {
         else {
             return Ok(None);
         };
-        Ok(Some(decode_grant_request(&bytes)?))
+        Ok(Some(serde_json::from_slice(&bytes)?))
     }
 
     pub fn failed_cancel(&self, source: &str, grant: u64, generation: u64) -> io::Result<bool> {
@@ -790,6 +792,67 @@ impl Record {
             return Err(invalid("powered handoff lost its successor reservation"));
         }
         Ok(())
+    }
+
+    /// Return `true` when an `AcquireManualLocomotionHandoff` referencing
+    /// `predecessor_grant` was interrupted during startup recovery while the
+    /// predecessor still occupied the ledger (including if the host crashed
+    /// between physical `retag()` and SQLite `transfer_powered_occupancy()`).
+    pub(crate) fn has_interrupted_handoff(&self, predecessor_grant: u64) -> io::Result<bool> {
+        let db = self.db.lock().unwrap();
+        let denied = serde_json::to_vec(&Outcome::Denied(HANDOFF_INTERRUPTED.into()))?;
+        let mut stmt = db
+            .prepare(
+                "SELECT request FROM operations WHERE kind='acquire' AND occupies=0 AND outcome=?",
+            )
+            .map_err(io::Error::other)?;
+        let mut rows = stmt.query(params![&denied]).map_err(io::Error::other)?;
+        while let Some(row) = rows.next().map_err(io::Error::other)? {
+            let bytes: Vec<u8> = row.get(0).map_err(io::Error::other)?;
+            if let Ok(Request::AcquireManualLocomotionHandoff { predecessor, .. }) =
+                serde_json::from_slice::<Request>(&bytes)
+                && predecessor.grant == predecessor_grant
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Recover the transferred successor generation from the predecessor's durable
+    /// `ManualLocomotionTransferred` receipt if the host crashed between
+    /// `transfer_powered_occupancy()` and `publish_grant()`.
+    pub(crate) fn transferred_generation(
+        &self,
+        predecessor_grant: u64,
+        successor_grant: u64,
+    ) -> io::Result<Option<u64>> {
+        let Ok(key) = i64::try_from(predecessor_grant) else {
+            return Ok(None);
+        };
+        let db = self.db.lock().unwrap();
+        let Some(bytes) = db
+            .query_row(
+                "SELECT outcome FROM operations WHERE id=? AND kind='acquire'",
+                params![key],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()
+            .map_err(io::Error::other)?
+        else {
+            return Ok(None);
+        };
+        Ok(match serde_json::from_slice::<Outcome>(&bytes)? {
+            Outcome::ManualLocomotionTransferred {
+                grant,
+                successor_grant: recorded_successor,
+                successor_generation,
+                ..
+            } if grant == predecessor_grant && recorded_successor == successor_grant => {
+                Some(successor_generation)
+            }
+            _ => None,
+        })
     }
 
     pub fn publish_grant(&self, grant: u64, outcome: &Outcome) -> io::Result<bool> {

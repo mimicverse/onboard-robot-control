@@ -68,6 +68,7 @@ struct Feed {
 }
 
 pub struct SnapshotSource {
+    path: std::path::PathBuf,
     feed: Arc<Feed>,
     worker: Option<JoinHandle<()>>,
 }
@@ -85,6 +86,11 @@ impl SnapshotSource {
             SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
             None,
         )?;
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
         bind(&listener, &SocketAddrUnix::new(path)?)?;
         listen(&listener, 1)?;
         let feed = Arc::new(Feed {
@@ -96,6 +102,7 @@ impl SnapshotSource {
         let source = Arc::clone(&feed);
         let worker = observer::spawn("robot-pose", cpus, move || source.serve(listener))?;
         Ok(Self {
+            path: path.to_path_buf(),
             feed,
             worker: Some(worker),
         })
@@ -118,6 +125,7 @@ impl Drop for SnapshotSource {
         {
             let _ = worker.join();
         }
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 

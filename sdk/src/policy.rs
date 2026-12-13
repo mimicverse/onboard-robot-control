@@ -68,6 +68,8 @@ pub struct BodyObservation {
     pub angular_velocity_rad_per_s: [f64; 3],
     /// Unit gravity vector projected into the body frame by the bound sampler.
     pub projected_gravity: [f64; 3],
+    /// Optional unit body orientation quaternion `[w, x, y, z]` from the bound sampler.
+    pub orientation_wxyz: Option<[f64; 4]>,
     pub first_observed: Instant,
     pub last_observed: Instant,
 }
@@ -211,11 +213,14 @@ impl<'a> FragmentOutput<'a> {
     }
 }
 
-/// Destination and effective joint limits of a qualified policy entry.
+/// Destination, nominal holding command, and effective joint limits of a qualified policy entry.
 #[derive(Clone, Debug)]
 pub struct PoweredEntryAxis {
     pub joint: String,
+    /// Target measured joint posture at the receiving mode's entry.
     pub position_rad: f64,
+    /// Calibrated nominal holding command at the receiving mode's entry posture.
+    pub hold_target_rad: f64,
     pub limits_rad: [f64; 2],
     pub tolerance_rad: f64,
 }

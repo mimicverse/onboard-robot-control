@@ -10,7 +10,7 @@ use std::{
     ops::RangeInclusive,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -42,6 +42,8 @@ struct IntervalSlot {
     span_ns: AtomicU64,
     angular_velocity: [AtomicU64; 3],
     gravity: [AtomicU64; 3],
+    has_orientation: AtomicBool,
+    orientation: [AtomicU64; 4],
 }
 
 struct PublishedSample {
@@ -49,6 +51,7 @@ struct PublishedSample {
     span_ns: u64,
     angular_velocity_rad_per_s: [f64; 3],
     projected_gravity: [f64; 3],
+    orientation_wxyz: Option<[f64; 4]>,
 }
 
 impl PublishedInterval {
@@ -76,6 +79,14 @@ impl PublishedInterval {
                 slot.gravity[axis]
                     .store(sample.projected_gravity[axis].to_bits(), Ordering::SeqCst);
             }
+            if let Some(quat) = sample.orientation_wxyz {
+                for (target, value) in slot.orientation.iter().zip(quat) {
+                    target.store(value.to_bits(), Ordering::SeqCst);
+                }
+                slot.has_orientation.store(true, Ordering::SeqCst);
+            } else {
+                slot.has_orientation.store(false, Ordering::SeqCst);
+            }
         }
         self.revision.store(revision, Ordering::SeqCst);
     }
@@ -98,12 +109,18 @@ impl PublishedInterval {
             let projected_gravity = std::array::from_fn(|axis| {
                 f64::from_bits(slot.gravity[axis].load(Ordering::SeqCst))
             });
+            let orientation_wxyz = slot.has_orientation.load(Ordering::SeqCst).then(|| {
+                std::array::from_fn(|axis| {
+                    f64::from_bits(slot.orientation[axis].load(Ordering::SeqCst))
+                })
+            });
             let (stamp, span_ns) = self.read_revision(revision)?;
             Some(PublishedSample {
                 stamp,
                 span_ns,
                 angular_velocity_rad_per_s,
                 projected_gravity,
+                orientation_wxyz,
             })
         };
         let sample = read().or_else(read).ok_or(io::ErrorKind::WouldBlock)?;
@@ -121,6 +138,7 @@ impl PublishedInterval {
             .map(|first_observed| BodyObservation {
                 angular_velocity_rad_per_s: sample.angular_velocity_rad_per_s,
                 projected_gravity: sample.projected_gravity,
+                orientation_wxyz: sample.orientation_wxyz,
                 first_observed,
                 last_observed,
             }))
@@ -167,6 +185,10 @@ impl BodyFeedback {
                 .map(|value| value * value)
                 .sum::<f64>()
                 .sqrt();
+            let orientation_ok = sample.orientation_wxyz.is_none_or(|quat| {
+                let qnorm = quat.iter().map(|value| value * value).sum::<f64>().sqrt();
+                quat.iter().all(|value| value.is_finite()) && (qnorm - 1.0).abs() <= 0.01
+            });
             sample.first_observed <= sample.last_observed
                 && sample.last_observed <= Instant::now()
                 && sample
@@ -174,6 +196,7 @@ impl BodyFeedback {
                     .iter()
                     .all(|value| value.is_finite())
                 && (norm - 1.0).abs() <= self.gravity_norm_tolerance
+                && orientation_ok
         });
         let mut last_observed = self.last_observed.lock().unwrap();
         let epoch = self.epoch.load(Ordering::SeqCst);
@@ -392,6 +415,7 @@ mod tests {
             last_observed: now,
             angular_velocity_rad_per_s: [0.0; 3],
             projected_gravity: [0.0, 0.0, -1.0],
+            orientation_wxyz: Some([1.0, 0.0, 0.0, 0.0]),
         };
         let batch = joint::Batch {
             binding: Arc::new(joint::Binding { joints: Vec::new() }),
@@ -460,6 +484,7 @@ mod tests {
             last_observed: now - Duration::from_millis(2),
             angular_velocity_rad_per_s: [0.0; 3],
             projected_gravity: [0.0, 0.0, -1.0],
+            orientation_wxyz: None,
         };
         let available = || view.available(Duration::from_secs(10), Duration::from_millis(5));
         view.publish(Some(sample));

@@ -199,7 +199,7 @@ pub(super) fn poll_until(descriptors: &mut [libc::pollfd], end: Instant) -> io::
             return Ok(false);
         }
         let timeout = libc::timespec {
-            tv_sec: remaining.as_secs() as libc::time_t,
+            tv_sec: remaining.as_secs().try_into().unwrap_or(libc::time_t::MAX),
             tv_nsec: remaining.subsec_nanos().into(),
         };
         // SAFETY: The poll descriptors and timeout are valid for the call.
@@ -265,7 +265,9 @@ impl<T> QueryLock<T> {
 
     pub(super) fn read(&self, readback: Option<&Readback<'_>>) -> io::Result<QueryGuard<'_, T>> {
         let Some(readback) = readback else {
-            return Ok(self.lock().unwrap());
+            return self
+                .lock()
+                .map_err(|_| io::Error::other("query lock poisoned"));
         };
         let attempt = || match self.try_lock() {
             Ok(guard) => Ok(Some(guard)),
@@ -300,7 +302,8 @@ impl<T> QueryLock<T> {
         {
             return Err(io::Error::last_os_error());
         }
-        self.readers.fetch_add(1, Ordering::AcqRel);
+        self.readers.fetch_add(1, Ordering::SeqCst);
+        std::sync::atomic::fence(Ordering::SeqCst);
         let _reader = ContendedReader(&self.readers);
 
         loop {
@@ -330,7 +333,7 @@ struct ContendedReader<'a>(&'a AtomicUsize);
 
 impl Drop for ContendedReader<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -356,10 +359,10 @@ impl<T> DerefMut for QueryGuard<'_, T> {
 impl<T> Drop for QueryGuard<'_, T> {
     fn drop(&mut self) {
         drop(self.guard.take());
-        // The registering readback retries the mutex after its AcqRel RMW.
-        // It either observes this unlock or is counted here and receives
-        // the event. The uncontended path does not enter the kernel.
-        if self.lock.readers.fetch_add(0, Ordering::AcqRel) != 0 {
+        // SeqCst fence establishes a total order between releasing the mutex and
+        // checking registered readers (Dekker pairing with QueryLock::read on ARM64).
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.lock.readers.load(Ordering::SeqCst) != 0 {
             self.lock.unlocked.notify();
         }
     }

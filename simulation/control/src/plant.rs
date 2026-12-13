@@ -43,7 +43,7 @@ pub struct Sample {
     pub enabled: Vec<bool>,
     pub angular_velocity: [f64; 3],
     pub gravity: [f64; 3],
-    root_orientation_wxyz: [f64; 4],
+    pub root_orientation_wxyz: [f64; 4],
     pub pose: Pose,
 }
 
@@ -101,10 +101,27 @@ pub struct Plant {
     inner: Py<PyAny>,
     snapshots: Option<SnapshotSource>,
     trace_targets: bool,
+    anchor: (Instant, u64),
     pub joints: Vec<String>,
     pub joint_limits: Vec<[f64; 2]>,
     pub substeps: usize,
     pub timestep: Duration,
+}
+
+fn bracket_clock_anchor() -> (Instant, u64) {
+    let mut best = (Instant::now(), monotonic_ns());
+    let mut best_span = Duration::MAX;
+    for _ in 0..8 {
+        let before = Instant::now();
+        let ns = monotonic_ns();
+        let after = Instant::now();
+        let span = after.saturating_duration_since(before);
+        if span < best_span {
+            best = (before + span / 2, ns);
+            best_span = span;
+        }
+    }
+    best
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -245,9 +262,7 @@ impl CycleTiming {
     }
 }
 
-fn with_plant_module<T>(
-    use_module: impl FnOnce(Bound<'_, PyModule>) -> PyResult<T>,
-) -> io::Result<T> {
+fn ensure_python_initialized() {
     static INITIALIZE: Once = Once::new();
     INITIALIZE.call_once(|| {
         // SAFETY: This executable initializes CPython only here, before the first attachment.
@@ -270,6 +285,12 @@ fn with_plant_module<T>(
             ffi::PyEval_SaveThread();
         }
     });
+}
+
+fn with_plant_module<T>(
+    use_module: impl FnOnce(Bound<'_, PyModule>) -> PyResult<T>,
+) -> io::Result<T> {
+    ensure_python_initialized();
     Python::attach(|py| use_module(PyModule::import(py, "simulation.mujoco.plant")?))
         .map_err(io::Error::other)
 }
@@ -299,6 +320,22 @@ pub struct PlantOpenConfig<'a> {
 }
 
 impl Plant {
+    #[cfg(test)]
+    pub(crate) fn test_stub(joints: Vec<String>, joint_limits: Vec<[f64; 2]>) -> Self {
+        ensure_python_initialized();
+        let inner = Python::attach(|py| py.None());
+        Self {
+            inner,
+            snapshots: None,
+            trace_targets: false,
+            anchor: (Instant::now(), 0),
+            joints,
+            joint_limits,
+            substeps: 1,
+            timestep: Duration::from_millis(20),
+        }
+    }
+
     pub fn open(config: PlantOpenConfig<'_>) -> io::Result<Self> {
         let PlantOpenConfig {
             scene,
@@ -333,6 +370,7 @@ impl Plant {
                 inner: inner.unbind(),
                 snapshots: None,
                 trace_targets: false,
+                anchor: bracket_clock_anchor(),
             })
         })?;
         if let Some((socket, uid, binding)) = robot_pose {
@@ -496,14 +534,17 @@ impl Plant {
             forward_world,
             root_orientation_wxyz,
         ) = values;
-        let now = Instant::now();
-        let observed = now
-            .checked_sub(Duration::from_nanos(
-                monotonic_ns()
-                    .checked_sub(ns)
-                    .ok_or(io::ErrorKind::InvalidData)?,
-            ))
-            .ok_or(io::ErrorKind::InvalidData)?;
+        if ns > monotonic_ns() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let (base, base_ns) = self.anchor;
+        let delta = Duration::from_nanos(ns.abs_diff(base_ns));
+        let observed = if ns >= base_ns {
+            base.checked_add(delta)
+        } else {
+            base.checked_sub(delta)
+        }
+        .ok_or(io::ErrorKind::InvalidData)?;
         if [positions.len(), velocities.len(), enabled.len()]
             .iter()
             .any(|len| *len != self.joints.len())

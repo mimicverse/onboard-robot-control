@@ -310,8 +310,16 @@ pub struct Source {
     pub modes: BTreeSet<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PrincipalKey {
+    pub uid: u32,
+    pub role: SourceRole,
+    pub generation: u64,
+}
+
 pub struct SessionSource {
     pub identity: String,
+    pub(crate) principal: PrincipalKey,
     pub modes: BTreeSet<String>,
     pub until: Option<u64>,
     pub historical: bool,
@@ -393,6 +401,10 @@ pub struct BodyBinding {
     /// Non-negative compliance margin beyond commanded joint limits accepted in measured feedback.
     /// Commanded targets always remain strictly within each joint's `[min_rad, max_rad]`.
     pub feedback_limit_margin_rad: f64,
+    /// Optional active-motion speed trip threshold (rad/s) enforced on live feedback.
+    pub max_active_velocity_rad_per_s: Option<f64>,
+    /// Optional per-cycle position tracking-error trip threshold (rad) enforced before submission.
+    pub max_tracking_error_rad: Option<f64>,
     pub stop_confirmation: BodyStopConfirmation,
 }
 
@@ -671,9 +683,15 @@ impl RunBinding {
                 io::Error::new(io::ErrorKind::PermissionDenied, "unrecognized peer")
             })?;
         let namespace = (&principal.identity, uid, principal.generation);
+        let principal_key = PrincipalKey {
+            uid,
+            role: principal.role,
+            generation: principal.generation,
+        };
         match (principal.role, execution) {
             (SourceRole::Independent, None) => Ok(SessionSource {
                 identity: serde_json::to_string(&namespace)?,
+                principal: principal_key,
                 modes: principal.modes.clone(),
                 until: None,
                 historical: false,
@@ -697,6 +715,7 @@ impl RunBinding {
                         binding.step,
                         binding.target_revision,
                     ))?,
+                    principal: principal_key,
                     modes: binding.modes,
                     until: Some(binding.until.ns),
                     historical,
@@ -719,6 +738,10 @@ impl BodyBinding {
         margin_rad.is_finite() && (0.0..=Self::MAX_FEEDBACK_LIMIT_MARGIN_RAD).contains(&margin_rad)
     }
 
+    pub fn valid_optional_positive_bound(value: Option<f64>) -> bool {
+        value.is_none_or(|limit| limit.is_finite() && limit > 0.0)
+    }
+
     fn configured(&self) -> bool {
         let ids: BTreeSet<_> = self.joints.values().map(|joint| joint.device_id).collect();
         !self.joints.is_empty()
@@ -730,6 +753,8 @@ impl BodyBinding {
             && self.stopped_velocity_rad_per_s.is_finite()
             && self.stopped_velocity_rad_per_s >= 0.0
             && Self::valid_feedback_limit_margin(self.feedback_limit_margin_rad)
+            && Self::valid_optional_positive_bound(self.max_active_velocity_rad_per_s)
+            && Self::valid_optional_positive_bound(self.max_tracking_error_rad)
     }
 
     fn mode_configured<Policy>(
@@ -945,6 +970,26 @@ impl BodyBinding {
                     "Body stop feedback for {name}: {issue}"
                 )));
             }
+            if requirement == FeedbackRequirement::Active
+                && let Some(max_velocity) = self.max_active_velocity_rad_per_s
+            {
+                let velocity = s.velocity_rad_per_s.ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("Body joint {} active velocity unavailable", device.name),
+                    )
+                })?;
+                let speed = velocity.abs();
+                if !speed.is_finite() || speed > max_velocity {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "Body joint {} exceeds active velocity: {speed} rad/s (limit {max_velocity} rad/s)",
+                            device.name,
+                        ),
+                    ));
+                }
+            }
             if matches!(
                 requirement,
                 FeedbackRequirement::Stopped | FeedbackRequirement::PoweredStopped
@@ -980,5 +1025,255 @@ impl BodyBinding {
             ));
         }
         Ok(())
+    }
+
+    pub(crate) fn check_tracking_error(
+        &self,
+        batch: &joint::Batch,
+        goals: &[joint::Goal],
+    ) -> io::Result<()> {
+        let Some(max_error) = self.max_tracking_error_rad else {
+            return Ok(());
+        };
+        for goal in goals {
+            let measured = batch
+                .samples
+                .iter()
+                .find(|(id, _)| *id == goal.id)
+                .and_then(|(_, sample)| sample.as_ref().ok())
+                .and_then(|sample| sample.position_rad);
+            let Some(measured) = measured else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "missing measured position for tracking error check",
+                ));
+            };
+            let error_rad = (goal.position_rad - measured).abs();
+            if !error_rad.is_finite() || error_rad > max_error {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Body joint ID {} tracking error {error_rad:.4} rad exceeds limit {max_error:.4} rad",
+                        goal.id
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn optional_active_motion_bounds_require_finite_positive_values() {
+        assert!(BodyBinding::valid_optional_positive_bound(None));
+        assert!(BodyBinding::valid_optional_positive_bound(Some(0.25)));
+        for invalid_value in [0.0, -0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(!BodyBinding::valid_optional_positive_bound(Some(
+                invalid_value
+            )));
+        }
+    }
+
+    #[test]
+    fn active_velocity_limit_trips_live_feedback() {
+        let now = Instant::now();
+        let binding = BodyBinding {
+            locomotion_session: false,
+            joints: [(
+                "knee".to_owned(),
+                JointRange {
+                    device_id: 13,
+                    min_rad: -1.0,
+                    max_rad: 1.0,
+                },
+            )]
+            .into(),
+            max_feedback_age: Duration::from_millis(50),
+            max_sample_span: Duration::from_millis(20),
+            adoption_margin: Duration::from_millis(2),
+            stopped_velocity_rad_per_s: 0.05,
+            feedback_limit_margin_rad: 0.0,
+            max_active_velocity_rad_per_s: Some(12.0),
+            max_tracking_error_rad: None,
+            stop_confirmation: BodyStopConfirmation {
+                minimum_duration: Duration::from_millis(5),
+                max_sample_gap: Duration::from_millis(20),
+                cancel_settlement_max_wait: None,
+            },
+        };
+        let device = Arc::new(joint::Binding {
+            joints: vec![joint::Joint {
+                id: 13,
+                name: "knee".into(),
+                position_limits_rad: Some([-1.2, 1.2]),
+                identified: true,
+            }],
+        });
+        let layout = binding.bind_device(&device, &[]).unwrap();
+        let make_batch = |velocity: Option<f64>| joint::Batch {
+            binding: Arc::clone(&device),
+            started_at: now,
+            finished_at: now,
+            samples: vec![(
+                13,
+                Ok(joint::Feedback {
+                    torque_enabled: true,
+                    torque_verified_at: Some(now),
+                    alarm: false,
+                    first_observed_at: now,
+                    last_observed_at: now,
+                    position_rad: Some(0.1),
+                    velocity_rad_per_s: velocity,
+                    current_a: None,
+                    voltage_v: None,
+                    temperature_c: None,
+                    status_flags: None,
+                }),
+            )],
+            synchronized: false,
+        };
+        binding
+            .samples(
+                &layout,
+                &make_batch(Some(11.9)),
+                false,
+                None,
+                FeedbackRequirement::Active,
+                |_| true,
+            )
+            .expect("velocity within active bound must pass");
+        let error = binding
+            .samples(
+                &layout,
+                &make_batch(Some(-12.5)),
+                false,
+                None,
+                FeedbackRequirement::Active,
+                |_| true,
+            )
+            .expect_err("velocity exceeding active bound must trip");
+        assert!(
+            error.to_string().contains("exceeds active velocity"),
+            "{error}"
+        );
+        let missing = binding
+            .samples(
+                &layout,
+                &make_batch(None),
+                false,
+                None,
+                FeedbackRequirement::Active,
+                |_| true,
+            )
+            .expect_err("missing velocity must fail closed when active velocity limit is set");
+        assert!(
+            missing.to_string().contains("velocity unavailable"),
+            "{missing}"
+        );
+    }
+
+    #[test]
+    fn tracking_error_bound_trips_excessive_and_nan_targets() {
+        let now = Instant::now();
+        let binding = BodyBinding {
+            locomotion_session: false,
+            joints: [(
+                "knee".to_owned(),
+                JointRange {
+                    device_id: 13,
+                    min_rad: -1.0,
+                    max_rad: 1.0,
+                },
+            )]
+            .into(),
+            max_feedback_age: Duration::from_millis(50),
+            max_sample_span: Duration::from_millis(20),
+            adoption_margin: Duration::from_millis(2),
+            stopped_velocity_rad_per_s: 0.05,
+            feedback_limit_margin_rad: 0.0,
+            max_active_velocity_rad_per_s: None,
+            max_tracking_error_rad: Some(0.25),
+            stop_confirmation: BodyStopConfirmation {
+                minimum_duration: Duration::from_millis(5),
+                max_sample_gap: Duration::from_millis(20),
+                cancel_settlement_max_wait: None,
+            },
+        };
+        let device = Arc::new(joint::Binding {
+            joints: vec![joint::Joint {
+                id: 13,
+                name: "knee".into(),
+                position_limits_rad: Some([-1.2, 1.2]),
+                identified: true,
+            }],
+        });
+        let batch = joint::Batch {
+            binding: Arc::clone(&device),
+            started_at: now,
+            finished_at: now,
+            samples: vec![(
+                13,
+                Ok(joint::Feedback {
+                    torque_enabled: true,
+                    torque_verified_at: Some(now),
+                    alarm: false,
+                    first_observed_at: now,
+                    last_observed_at: now,
+                    position_rad: Some(0.1),
+                    velocity_rad_per_s: Some(0.0),
+                    current_a: None,
+                    voltage_v: None,
+                    temperature_c: None,
+                    status_flags: None,
+                }),
+            )],
+            synchronized: false,
+        };
+        binding
+            .check_tracking_error(
+                &batch,
+                &[joint::Goal {
+                    id: 13,
+                    position_rad: 0.34,
+                }],
+            )
+            .expect("tracking error within 0.25 rad must pass");
+        assert!(
+            binding
+                .check_tracking_error(
+                    &batch,
+                    &[joint::Goal {
+                        id: 13,
+                        position_rad: 0.36,
+                    }],
+                )
+                .is_err()
+        );
+        assert!(
+            binding
+                .check_tracking_error(
+                    &batch,
+                    &[joint::Goal {
+                        id: 13,
+                        position_rad: f64::NAN,
+                    }],
+                )
+                .is_err()
+        );
+        assert!(
+            binding
+                .check_tracking_error(
+                    &batch,
+                    &[joint::Goal {
+                        id: 99,
+                        position_rad: 0.1,
+                    }],
+                )
+                .is_err()
+        );
     }
 }

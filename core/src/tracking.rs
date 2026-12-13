@@ -135,6 +135,7 @@ pub(super) enum Wake {
         index: u64,
         at: Instant,
         deadline: Instant,
+        handoff_epoch: u64,
         request: Option<ManualRequest>,
     },
     Missing(Instant),
@@ -168,6 +169,8 @@ pub(super) struct Scheduler {
     single_reference: bool,
     manual_slots: Option<NonZeroU32>,
     enabled: AtomicBool,
+    handoff_paused: AtomicBool,
+    handoff_epoch: AtomicU64,
     manual_receipt_pending: AtomicBool,
     manual_sample: Mutex<Option<ManualSample>>,
 }
@@ -223,6 +226,8 @@ impl Scheduler {
             single_reference: matches!(mode.policy.input, ReferenceInput::Playback(_)),
             manual_slots,
             enabled: false.into(),
+            handoff_paused: false.into(),
+            handoff_epoch: AtomicU64::new(0),
             manual_receipt_pending: false.into(),
             manual_sample: Mutex::new(None),
         })
@@ -282,16 +287,57 @@ impl Scheduler {
         self.window.lock().unwrap().manual_pending.take()
     }
 
+    pub fn pause_for_handoff(&self) {
+        self.handoff_epoch.fetch_add(1, Ordering::AcqRel);
+        self.handoff_paused.store(true, Ordering::Release);
+    }
+
+    pub fn resume_from_handoff(&self) {
+        // Rebase the manual pacing cutoff monotonically so paused qualification time
+        // cannot trip a false MissingSlot or be rewound by a preempted cycle tick.
+        self.handoff_epoch.fetch_add(1, Ordering::AcqRel);
+        self.advance_cutoff(Instant::now());
+        self.handoff_paused.store(false, Ordering::Release);
+        self.wake();
+    }
+
+    pub fn is_handoff_paused(&self) -> bool {
+        self.handoff_paused.load(Ordering::Acquire)
+    }
+
+    pub fn handoff_epoch(&self) -> u64 {
+        self.handoff_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn restore_manual_request(&self, request: ManualRequest) {
+        let mut window = self.window.lock().unwrap();
+        if window.manual_pending.is_none() {
+            window.manual_pending = Some(request);
+            self.manual_receipt_pending.store(false, Ordering::Release);
+        }
+    }
+
     pub fn next_manual(&self, issued: &mut u64) -> Wake {
         loop {
             if self.is_closed() {
                 return Wake::Closed;
+            }
+            let handoff_epoch = self.handoff_epoch.load(Ordering::Acquire);
+            if self.handoff_paused.load(Ordering::Acquire) {
+                // Woken immediately by `resume_from_handoff()` or `close()` via `self.wake()`.
+                thread::park_timeout(Duration::from_millis(50));
+                continue;
             }
             let cutoff = self.cutoff();
             let now = Instant::now();
             let first = *issued == 0;
             let due = if first { cutoff } else { cutoff + self.budget };
             if now >= due || *issued == SLOT_BASE {
+                if self.handoff_paused.load(Ordering::Acquire)
+                    || self.handoff_epoch.load(Ordering::Acquire) != handoff_epoch
+                {
+                    continue;
+                }
                 return self.missing(due);
             }
             if !first && now < cutoff {
@@ -313,19 +359,32 @@ impl Scheduler {
                 thread::park_timeout(cutoff.duration_since(now));
                 continue;
             }
+            if self.handoff_paused.load(Ordering::Acquire)
+                || self.handoff_epoch.load(Ordering::Acquire) != handoff_epoch
+            {
+                if let Some(request) = request {
+                    self.restore_manual_request(request);
+                }
+                continue;
+            }
             if request.is_some() {
                 self.manual_receipt_pending.store(true, Ordering::Release);
             }
             let at = if first { now } else { cutoff };
             let index = *issued;
             *issued += 1;
-            self.set_cutoff(at + self.period);
+            if first {
+                self.set_cutoff(at + self.period);
+            } else {
+                self.advance_cutoff(at + self.period);
+            }
             let end = at + self.budget;
             let deadline = if first { end.min(cutoff) } else { end };
             return Wake::Manual {
                 index,
                 at,
                 deadline,
+                handoff_epoch,
                 request,
             };
         }
@@ -352,8 +411,15 @@ impl Scheduler {
 
     fn set_cutoff(&self, at: Instant) {
         // Every published cutoff is within this grant's monotonic deadline.
-        let ns = u64::try_from(at.duration_since(self.anchor.0).as_nanos()).unwrap();
+        let ns = u64::try_from(at.saturating_duration_since(self.anchor.0).as_nanos())
+            .unwrap_or(u64::MAX);
         self.cutoff_ns.store(ns, Ordering::Release);
+    }
+
+    fn advance_cutoff(&self, at: Instant) {
+        let ns = u64::try_from(at.saturating_duration_since(self.anchor.0).as_nanos())
+            .unwrap_or(u64::MAX);
+        self.cutoff_ns.fetch_max(ns, Ordering::AcqRel);
     }
 
     fn next_tick(&self, window: &Window) -> Instant {
@@ -653,7 +719,7 @@ impl Scheduler {
     pub fn close(&self) {
         // Record cancellation on the receipt clock at the fence. Using Core's
         // time origin makes its later stamp recover this exact observation.
-        let elapsed = Duration::from_nanos(monotonic_ns() - self.anchor.1);
+        let elapsed = Duration::from_nanos(monotonic_ns().saturating_sub(self.anchor.1));
         self.publish_close(elapsed, MotionEnd::Cancelled);
     }
 

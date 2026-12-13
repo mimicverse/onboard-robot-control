@@ -1,7 +1,15 @@
 // SPDX-FileCopyrightText: 2026 mimicverse.ai
 // SPDX-License-Identifier: GPL-3.0-only
 
+#![forbid(unsafe_code)]
+
 pub use onboard_robot_control_locomotion::LocomotionPolicy;
+pub use onboard_robot_control_locomotion::multi_input::{
+    MultiInputContract, MultiInputEngine, NamedTensorInput,
+};
+pub use onboard_robot_control_locomotion::startup::{
+    StartupPolicyKind, StartupProfile, StartupReferenceRow,
+};
 use onboard_robot_control_locomotion::{
     ACTIONS, Joint, JointGoalRange, Runtime, SettlingLimits, TransitionDirection, TransitionLimits,
     TransitionSource, WalkEntry,
@@ -34,6 +42,12 @@ pub struct LocomotionProfile {
     max_observation_age: Duration,
     max_observation_span: Duration,
     submission_budget: Duration,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    imu_median_filter: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    reject_out_of_bounds_action: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    startup: Option<StartupProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     terminal: Option<TerminalProfile>,
     #[serde(flatten)]
@@ -57,11 +71,21 @@ struct VelocityProfile {
     manual_acceleration: Option<WalkAcceleration>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     delay_actor_body_one_tick: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    delay_joint_velocity_one_tick: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     min_home_gravity_alignment: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     home_ramp: Option<HomeRampProfile>,
     entry: WalkEntry,
+}
+
+fn default_delay_joint_velocity_one_tick() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 #[derive(Deserialize, Serialize)]
@@ -138,6 +162,11 @@ struct TransitionProfile {
     reference: PathBuf,
     direction: TransitionDirection,
     limits: TransitionLimits,
+    #[serde(
+        default = "default_delay_joint_velocity_one_tick",
+        skip_serializing_if = "is_true"
+    )]
+    delay_joint_velocity_one_tick: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -363,9 +392,30 @@ impl LocomotionProfile {
         }?;
         let delay_body = matches!(&self.command, CommandProfile::Velocity(profile)
             if profile.delay_actor_body_one_tick);
-        policy
+        let delay_velocity = match &self.command {
+            CommandProfile::Velocity(profile) => profile.delay_joint_velocity_one_tick,
+            CommandProfile::Transition { transition } => transition.delay_joint_velocity_one_tick,
+        };
+        let mut policy = policy
             .with_actor_body_delay(delay_body)
-            .with_goal_ranges(&ranges)
+            .with_joint_velocity_delay(delay_velocity)
+            .with_imu_median_filter(self.imu_median_filter)
+            .with_reject_out_of_bounds_action(self.reject_out_of_bounds_action)
+            .with_goal_ranges(&ranges)?;
+        if let Some(startup) = self.startup.clone() {
+            policy = policy.with_startup_profile(startup)?;
+        }
+        Ok(policy)
+    }
+
+    /// Load a rank-N / multi-input ONNX policy engine (e.g. motion-tracking or SONIC models).
+    pub fn load_multi_input_engine(
+        model: &Path,
+        contract: MultiInputContract,
+        inference_threads: NonZeroUsize,
+    ) -> io::Result<MultiInputEngine> {
+        let bytes = fs::read(model)?;
+        MultiInputEngine::load(&bytes, contract, inference_threads)
     }
 
     pub fn prepare(
@@ -415,9 +465,8 @@ impl LocomotionProfile {
 impl<'a> LocomotionMode<'a> {
     fn bind_motion_phases(&self, policy: &mut LocomotionPolicy) -> io::Result<()> {
         if let CommandProfile::Velocity(velocity) = &self.profile.command {
-            if let Some(alignment) = velocity.min_home_gravity_alignment {
-                policy.bind_velocity_orientation(alignment)?;
-            }
+            let alignment = velocity.min_home_gravity_alignment.unwrap_or(0.5);
+            policy.bind_velocity_orientation(alignment)?;
             if let Some(ramp) = &velocity.home_ramp {
                 policy.bind_home_ramp(self.period, ramp.duration, ramp.bypass_error_rad)?;
             }
@@ -603,7 +652,8 @@ pub fn installed_asset(path: &Path) -> io::Result<PathBuf> {
         return Err(rejected());
     }
     // The managed launch has checked the payload's exact member set and digests.
-    let expected = env::current_dir()?.join("payload").join(member);
+    let root = env::current_dir()?.join("payload").canonicalize()?;
+    let expected = root.join(member);
     if expected.canonicalize()? != expected || !expected.is_file() {
         return Err(rejected());
     }

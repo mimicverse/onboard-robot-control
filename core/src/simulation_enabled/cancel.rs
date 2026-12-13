@@ -141,13 +141,15 @@ struct ResetReservation<'a> {
 impl Drop for ResetReservation<'_> {
     fn drop(&mut self) {
         let mut gate = self.gate.lock().unwrap();
-        gate.reset_reserved = false;
-        if matches!(gate.phase, Gate::ResetReserved) && !gate.resetting.is_active() {
-            gate.phase = if gate.reset_required {
-                Gate::ResetRequired
-            } else {
-                Gate::Free
-            };
+        if !gate.resetting.is_active() {
+            gate.reset_reserved = false;
+            if matches!(gate.phase, Gate::ResetReserved) {
+                gate.phase = if gate.reset_required {
+                    Gate::ResetRequired
+                } else {
+                    Gate::Free
+                };
+            }
         }
     }
 }
@@ -353,7 +355,13 @@ impl<B: Device> Core<B> {
             let owner = self.gate.lock().unwrap().owner().cloned();
             if let Some(owner) = owner {
                 // An expired reset cannot consume the original protection reserve.
-                let _ = B::stop(self, &owner, protection_end, &mut progress.fenced, false);
+                let _ = B::stop(
+                    self,
+                    &owner,
+                    protection_end,
+                    &mut progress.fenced,
+                    crate::device::StopMode::Normal,
+                );
             }
         }
         let outcome = Arc::new(Outcome::Closed {
@@ -473,6 +481,12 @@ impl<B: Device> Core<B> {
             }
             Gate::Open(owner) => {
                 let owner = owner.clone();
+                if gate
+                    .powered_handoff
+                    .is_some_and(|reservation| reservation.predecessor == owner.grant)
+                {
+                    gate.powered_handoff = None;
+                }
                 let check = StopCheck::claim(&owner.stop_check);
                 self.close_gate(&mut gate.phase, &owner, None, false);
                 if let Some(check) = check {
@@ -631,6 +645,7 @@ impl<B: Device> Core<B> {
                 }
                 let mut gate = self.gate.lock().unwrap();
                 let mut reset = gate.resetting.take().expect("reset owns the gate");
+                gate.reset_reserved = false;
                 debug_assert_eq!(reset.grant, *grant);
                 let owner = reset.owner.take();
                 let authority_until = Some(reset.authority_until);

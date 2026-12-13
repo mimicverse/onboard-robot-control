@@ -78,9 +78,15 @@ pub struct Capture {
     pub stop: StopCapture,
 }
 
+const MAX_COMPLETED_CAPTURE: usize = 65_536;
+
 impl Capture {
     pub fn record(&self, tx: Transaction, completed: Completed) {
-        self.completed.write().insert(tx, completed);
+        let mut guard = self.completed.write();
+        guard.insert(tx, completed);
+        while guard.len() > MAX_COMPLETED_CAPTURE {
+            guard.pop_first();
+        }
     }
 
     fn at(&self, generation: u64, request: u64) -> Option<Completed> {

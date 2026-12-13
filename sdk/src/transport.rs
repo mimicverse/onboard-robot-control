@@ -173,8 +173,23 @@ impl Client {
         Ok(socket.into())
     }
     pub fn call(&mut self, request: &Request) -> io::Result<Outcome> {
-        RequestFrame::encode(request)?.write_to(&mut self.0)?;
+        self.send_request(request)?;
+        self.read_outcome()
+    }
+    pub fn send_request(&mut self, request: &Request) -> io::Result<()> {
+        RequestFrame::encode(request)?.write_to(&mut self.0)
+    }
+    pub fn read_outcome(&mut self) -> io::Result<Outcome> {
         read_outcome(&mut self.0)
+    }
+    pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
+        self.0.set_read_timeout(timeout)
+    }
+    pub fn set_write_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
+        self.0.set_write_timeout(timeout)
+    }
+    pub fn into_stream(self) -> UnixStream {
+        self.0
     }
     pub fn manage(&mut self, request: Management) -> io::Result<ManagementReport> {
         send(&mut self.0, &request)?;

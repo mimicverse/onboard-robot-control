@@ -6,6 +6,7 @@
 from fractions import Fraction
 from hashlib import sha256
 import json
+import math
 from pathlib import Path
 
 import mujoco
@@ -110,7 +111,7 @@ class Plant:
             self._read_mode_actuation(scenario["mode_actuation"], scenario["support_geoms"])
             if "mode_actuation" in scenario else {}
         )
-        self._receiver_kp = None
+        self._receiver_gains = None
         self._receiver_active = False
         self._entry_targets = None
         self._target_transaction = None
@@ -153,24 +154,19 @@ class Plant:
                 raise ValueError("Invalid proportional or derivative gain")
         prepared = {}
         for name, entry in modes.items():
-            receiver_kp = None
+            receiver_gains = None
             if "receiver_mode" in entry:
                 receiver_name = entry["receiver_mode"]
                 if (not isinstance(receiver_name, str) or receiver_name == name
                         or receiver_name not in modes):
                     raise ValueError("Invalid receiver mode")
                 receiver = modes[receiver_name]
-                if receiver["kd_gain"] != entry["kd_gain"]:
-                    raise ValueError("An enabled handoff requires a shared derivative gain")
-                source_kp, receiver_kp = entry["kp_gain"], receiver["kp_gain"]
-                effective = source_kp * (receiver_kp / source_kp) if source_kp else 0
-                if effective != receiver_kp:
-                    raise ValueError("Receiver gain cannot be represented by the enabled controller")
+                receiver_gains = (receiver["kp_gain"], receiver["kd_gain"])
             targets = (
                 self._entry_targets_for(entry["entry_targets_rad"])
                 if "entry_targets_rad" in entry else None
             )
-            prepared[name] = (entry, receiver_kp, targets)
+            prepared[name] = (entry, receiver_gains, targets)
         return prepared
 
     def _entry_targets_for(self, targets):
@@ -180,7 +176,7 @@ class Plant:
             raise ValueError("Entry targets must match the locomotion joint names")
         values = [targets[name] for name in names]
         if not all(
-            type(value) in (int, float) and low <= value <= high
+            type(value) in (int, float) and math.isfinite(value) and low <= value <= high
             for value, (low, high) in zip(values, self.joint_limits_rad[:count], strict=True)
         ):
             raise ValueError("Entry targets must stay within the physical joint limits")
@@ -192,13 +188,13 @@ class Plant:
         if not self._off.all():
             raise RuntimeError("Mode actuation can change only with torque off")
         if mode is None:
-            settings, receiver_kp, targets = None, None, None
+            settings, receiver_gains, targets = None, None, None
         else:
             if mode not in self._mode_actuation:
                 raise ValueError(f"Missing actuation for tracking mode {mode!r}")
-            settings, receiver_kp, targets = self._mode_actuation[mode]
+            settings, receiver_gains, targets = self._mode_actuation[mode]
         self._world.select_actuation(settings, self._target)
-        self._receiver_kp = receiver_kp
+        self._receiver_gains = receiver_gains
         self._receiver_active = False
         self._entry_targets = targets
 
@@ -244,15 +240,15 @@ class Plant:
             raise RuntimeError("A position target requires an enabled actuator")
         cycle = self._world.begin_target_trace(transaction) if transaction is not None else None
         if receiver:
-            if self._receiver_kp is None or indices != self._locomotion_scope:
+            if self._receiver_gains is None or indices != self._locomotion_scope:
                 raise RuntimeError("Receiver gains require the selected locomotion mode and scope")
             if not self._receiver_active:
-                self._world.set_body_kp(self._receiver_kp)
+                self._world.set_body_gains(*self._receiver_gains)
                 self._receiver_active = True
         self._target[indices] = positions
         self._target_transaction = transaction
         if cycle is not None:
-            self._world.finish_target_trace(cycle, self._target, receiver)
+            self._world.finish_target_trace(cycle, self._target, receiver or self._receiver_active)
 
     def tick(self, tracking_indices: list[int] | None = None) -> None:
         tracking = tracking_indices == self._locomotion_scope
@@ -292,9 +288,9 @@ class Plant:
         """Select the qualified next actuation while retaining the actual support target."""
         if not self.powered_handoff_support():
             raise RuntimeError("Powered handoff has no verified support")
-        settings, receiver_kp, _ = self._mode_actuation[mode]
-        self._world.select_actuation(settings, self._target)
-        self._receiver_kp = receiver_kp
+        settings, receiver_gains, _ = self._mode_actuation[mode]
+        self._world.select_actuation(settings, self._target, preserve_state=True)
+        self._receiver_gains = receiver_gains
         self._receiver_active = False
         # The live queue is qualified during the powered handoff.
         self._entry_targets = None

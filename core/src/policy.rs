@@ -13,8 +13,9 @@ use crate::{
 };
 use onboard_hardware_sdk::joint;
 use onboard_robot_control_sdk::{
-    AdoptedSlot, BodyObservation, ControlPolicy, DeviceTransaction, FragmentOutput, JointFeedback,
-    MotionStage, PolicyObservation, PolicySnapshot, PrefixRequirement, Sample, StepControl,
+    ActuationPhase, AdoptedSlot, BodyObservation, ControlPolicy, DeviceTransaction, FragmentOutput,
+    JointFeedback, MotionStage, PolicyObservation, PolicySnapshot, PrefixRequirement, Sample,
+    StepControl,
 };
 use std::{
     collections::VecDeque,
@@ -381,6 +382,7 @@ pub struct Tracking {
     previous_targets: Vec<f64>,
     goals: Vec<Vec<joint::Goal>>,
     goal_template: Vec<joint::Goal>,
+    applied_actuation: ActuationPhase,
 }
 
 impl Tracking {
@@ -572,9 +574,18 @@ impl Tracking {
                 previous_targets: reserved(axis_count)?,
                 goals,
                 goal_template,
+                applied_actuation: ActuationPhase::Primary,
             },
             worker,
         ))
+    }
+
+    pub(super) fn applied_actuation(&self) -> ActuationPhase {
+        self.applied_actuation
+    }
+
+    pub(super) fn mark_actuation_applied(&mut self, phase: ActuationPhase) {
+        self.applied_actuation = phase;
     }
 
     pub(super) fn confirm(

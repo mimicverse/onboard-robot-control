@@ -12,19 +12,39 @@ use ort::{
     sys::{ORT_API_VERSION, OrtApiBase},
     value::{Outlet, Tensor, TensorElementType, ValueType},
 };
-use std::{io, num::NonZeroUsize, path::Path, sync::OnceLock, time::Duration};
+use std::{
+    io,
+    num::NonZeroUsize,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
 
 pub(super) fn install_runtime(library: &Path) -> io::Result<()> {
-    // Every session uses the process-wide native API. Keep its provider loaded.
-    static LOADED: OnceLock<Library> = OnceLock::new();
-    let library = library.canonicalize()?;
+    // Every session uses the process-wide native API. Serialize installation and
+    // retain the loaded provider library for the lifetime of the process.
+    static INSTALL_LOCK: Mutex<()> = Mutex::new(());
+    static LOADED: OnceLock<(PathBuf, Library)> = OnceLock::new();
+    let canonical = library.canonicalize()?;
+    let _guard = INSTALL_LOCK
+        .lock()
+        .map_err(|_| io::Error::other("ONNX Runtime install lock poisoned"))?;
+    if let Some((installed_path, _)) = LOADED.get() {
+        if installed_path == &canonical {
+            return Ok(());
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "ONNX Runtime API is already installed from a different library",
+        ));
+    }
     // SAFETY: The assembly pins and verifies this native ONNX Runtime shared library
     // path before launch; the library is retained for the life of the process in LOADED.
-    let library = unsafe { Library::new(library) }.map_err(io::Error::other)?;
+    let loaded = unsafe { Library::new(&canonical) }.map_err(io::Error::other)?;
     // SAFETY: `OrtGetApiBase` is the versioned C entry point exported by the pinned
-    // ONNX Runtime library, and `library` remains loaded in `LOADED` for the process lifetime.
+    // ONNX Runtime library, and `loaded` remains loaded in `LOADED` for the process lifetime.
     let api = unsafe {
-        let entry = library
+        let entry = loaded
             .get::<unsafe extern "system" fn() -> *const OrtApiBase>(b"OrtGetApiBase")
             .map_err(io::Error::other)?;
         let base = entry()
@@ -41,9 +61,7 @@ pub(super) fn install_runtime(library: &Path) -> io::Result<()> {
             "ONNX Runtime API is already installed",
         ));
     }
-    LOADED
-        .set(library)
-        .expect("ONNX Runtime API installs only once");
+    let _ = LOADED.set((canonical, loaded));
     Ok(())
 }
 

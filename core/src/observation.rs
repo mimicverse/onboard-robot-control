@@ -22,7 +22,7 @@ use std::{
     os::unix::net::UnixStream,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -39,6 +39,22 @@ pub(super) struct BodySource {
 }
 
 impl BodySource {
+    pub(super) fn new(
+        source: Arc<BodyFeedback>,
+        max_age: Duration,
+        max_span: Duration,
+    ) -> io::Result<Self> {
+        if max_age.is_zero() || max_span.is_zero() || Instant::now().checked_add(max_age).is_none()
+        {
+            return Err(invalid("invalid body observation limits"));
+        }
+        Ok(Self {
+            source,
+            max_age,
+            max_span,
+        })
+    }
+
     pub(super) fn bind(modes: &[Mode]) -> io::Result<Self> {
         let mut sources = modes.iter().filter_map(Mode::body);
         let (source, mut max_age, mut max_span) = sources
@@ -60,6 +76,10 @@ impl BodySource {
         })
     }
 
+    pub(super) fn available(&self) -> bool {
+        self.source.available(self.max_age, self.max_span)
+    }
+
     fn observation(&self) -> io::Result<Option<(BodyObservation, Instant)>> {
         self.source.observation(self.max_age, self.max_span)
     }
@@ -73,6 +93,7 @@ pub struct ObservationPermit {
     pub feedback: bool,
     pub receipts: bool,
     pub body_feedback: bool,
+    pub standby_feedback: bool,
     pub active: Mutex<bool>,
     pub capacity: NonZeroUsize,
     pub check_period: Duration,
@@ -117,9 +138,13 @@ struct StandbyBatch {
     batch: Arc<joint::Batch>,
 }
 
+const SEQ_MASK: u64 = (1u64 << 48) - 1;
+
 #[derive(Default)]
 struct Reader {
-    mask: AtomicU8,
+    /// Packs `(session_epoch << 8) | event_mask` so producers detect slot reuse.
+    state: AtomicU64,
+    /// Packs `(session_epoch << 48) | (next_sequence & SEQ_MASK)`.
     next: AtomicU64,
     queue: Mutex<Option<Queue>>,
     readable: Condvar,
@@ -205,7 +230,7 @@ impl Feed {
     pub fn receives_receipts(&self) -> bool {
         self.readers
             .iter()
-            .any(|reader| reader.mask.load(Ordering::Acquire) & RECEIPTS != 0)
+            .any(|reader| (reader.state.load(Ordering::Acquire) as u8) & RECEIPTS != 0)
     }
 
     pub fn gimbal(
@@ -255,20 +280,29 @@ impl Feed {
 
 impl Reader {
     fn post(&self, kind: u8, event: impl FnOnce() -> Option<Event>) -> bool {
-        if self.mask.load(Ordering::Acquire) & kind == 0 {
+        let state = self.state.load(Ordering::Acquire);
+        if (state as u8) & kind == 0 {
             return false;
         }
-        // Publish in queue order. A skipped event still consumes a sequence.
+        // Publish in queue order. A skipped event still consumes a sequence,
+        // but only for the exact session epoch observed before try_lock.
         let queue = self.queue.try_lock();
-        if self.mask.load(Ordering::Acquire) & kind == 0 {
+        if self.state.load(Ordering::Acquire) != state {
             return false;
         }
-        let Ok(sequence) = self
+        let epoch = state >> 8;
+        let Ok(previous) = self
             .next
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |word| {
+                ((word >> 48) == epoch).then(|| {
+                    let seq = word & SEQ_MASK;
+                    (epoch << 48) | ((seq + 1) & SEQ_MASK)
+                })
+            })
         else {
             return false;
         };
+        let sequence = previous & SEQ_MASK;
         if let Ok(mut queue) = queue
             && let Some(queue) = queue.as_mut()
             && queue.events.len() < queue.limit
@@ -294,7 +328,7 @@ impl<B: Device> Core<B> {
             .feed
             .readers
             .iter()
-            .any(|reader| reader.mask.load(Ordering::Acquire) & STANDBY_FEEDBACK != 0)
+            .any(|reader| (reader.state.load(Ordering::Acquire) as u8) & STANDBY_FEEDBACK != 0)
         {
             return Err(io::ErrorKind::NotConnected.into());
         }
@@ -369,19 +403,10 @@ impl<B: Device> Core<B> {
     /// admitted reader has its own permit, bounded queue and sequence coverage.
     pub fn serve_observations(
         &self,
-        socket: UnixStream,
-        permit: &ObservationPermit,
-    ) -> io::Result<()> {
-        self.serve_observations_with_standby(socket, permit, false)
-    }
-
-    /// Serve the existing observation protocol with the opted-in standby projection.
-    pub fn serve_observations_with_standby(
-        &self,
         mut socket: UnixStream,
         permit: &ObservationPermit,
-        standby: bool,
     ) -> io::Result<()> {
+        let standby = permit.standby_feedback;
         let mask = (u8::from(permit.feedback) * FEEDBACK)
             | (u8::from(permit.receipts) * RECEIPTS)
             | (u8::from(permit.body_feedback) * BODY_FEEDBACK)
@@ -410,19 +435,26 @@ impl<B: Device> Core<B> {
             .readers
             .iter()
             .find_map(|reader| {
-                if reader.mask.load(Ordering::Acquire) != 0 {
+                if (reader.state.load(Ordering::Acquire) as u8) != 0 {
                     return None;
                 }
                 let queue = reader.queue.lock().unwrap();
                 queue.is_none().then_some((reader, queue))
             })
             .ok_or(io::ErrorKind::AlreadyExists)?;
-        let next_sequence = reader.next.load(Ordering::Relaxed);
+        let prev_epoch = (reader.state.load(Ordering::Acquire) >> 8) as u16;
+        let epoch = u64::from(prev_epoch.wrapping_add(1).max(1));
+        let next_sequence = reader.next.load(Ordering::Acquire) & SEQ_MASK;
+        reader
+            .next
+            .store((epoch << 48) | next_sequence, Ordering::Release);
         let limit = permit.capacity.get();
         let mut events = VecDeque::new();
         events.try_reserve_exact(limit).map_err(io::Error::other)?;
         *queue = Some(Queue { limit, events });
-        reader.mask.store(mask, Ordering::Release);
+        reader
+            .state
+            .store((epoch << 8) | u64::from(mask), Ordering::Release);
         drop(queue);
 
         let mut writer = ObservationWriter {
@@ -515,7 +547,8 @@ impl<B: Device> Core<B> {
             }
         })();
         let mut queue = reader.queue.lock().unwrap();
-        reader.mask.store(0, Ordering::Release);
+        let closed_state = reader.state.load(Ordering::Acquire) & !0xff;
+        reader.state.store(closed_state, Ordering::Release);
         let old = queue.take();
         drop(queue);
         drop(old);
@@ -578,7 +611,15 @@ impl<B: Device> Core<B> {
                     position_rad: f.position_rad,
                     velocity_rad_per_s: f.velocity_rad_per_s,
                     torque_enabled: f.torque_enabled,
+                    torque_verified_at: f
+                        .torque_verified_at
+                        .map(|at| self.stamp(at))
+                        .transpose()?,
                     alarm: f.alarm,
+                    current_a: f.current_a,
+                    voltage_v: f.voltage_v,
+                    temperature_c: f.temperature_c,
+                    status_flags: f.status_flags,
                 },
                 Err(f) => JointObservation::Fault {
                     kind: format!("{:?}", f.kind),
@@ -628,7 +669,7 @@ impl<B: Device> Core<B> {
                     yaw_deg: attitude.yaw_deg,
                     pitch_deg: attitude.pitch_deg,
                     yaw_rate_deg_per_s: attitude.yaw_rate_deg_per_s,
-                    // Legacy frames use the original implicit calibration zero.
+                    // CalibrationAlignment omits explicit command-center reference.
                     pitch_reference: match attitude.pitch_reference {
                         PitchReference::CalibrationAlignment => None,
                         PitchReference::CommandCenter => Some(GimbalPitchReference::CommandCenter),
@@ -705,6 +746,7 @@ impl<B: Device> Core<B> {
                     valid_until: self.stamp(valid_until)?,
                     angular_velocity_rad_per_s: sample.angular_velocity_rad_per_s,
                     projected_gravity: sample.projected_gravity,
+                    orientation_wxyz: sample.orientation_wxyz,
                 })
             })
             .transpose()?;
@@ -736,12 +778,15 @@ mod tests {
                 last_observed: now,
                 angular_velocity_rad_per_s: [0.2, 0.0, 0.0],
                 projected_gravity: [0.0, 0.0, -1.0],
+                orientation_wxyz: None,
             }))
             .unwrap();
         let reader = Reader::default();
-        reader
-            .mask
-            .store(RECEIPTS | BODY_FEEDBACK, Ordering::Release);
+        reader.next.store(1u64 << 48, Ordering::Release);
+        reader.state.store(
+            (1u64 << 8) | u64::from(RECEIPTS | BODY_FEEDBACK),
+            Ordering::Release,
+        );
         *reader.queue.lock().unwrap() = Some(Queue {
             limit: 2,
             events: VecDeque::with_capacity(2),
