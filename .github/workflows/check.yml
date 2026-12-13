@@ -60,4 +60,7 @@ jobs:
         env:
           SIM_PYTHON: /usr/bin/python3.12
           PYO3_PYTHON: /usr/bin/python3.12
-        run: ci/check.sh --with-simulation
+        run: |
+          PYTHON=/usr/bin/python3.12 ci/prepare.sh >/dev/null
+          cargo fetch --manifest-path simulation/control/Cargo.toml --locked
+          ci/check.sh --with-simulation
