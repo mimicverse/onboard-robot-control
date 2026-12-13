@@ -61,7 +61,7 @@ impl<T> Sender<T> {
         let queue = &self.queue;
         let written = queue.written.load(Ordering::Relaxed);
         let capacity = queue.slots.len();
-        // Positions are never incremented beyond this activation’s bounded input.
+        // Positions are never incremented beyond this activation's bounded input.
         if queue.receiver_done.load(Ordering::Acquire)
             || written - queue.read.load(Ordering::Acquire) == capacity
         {

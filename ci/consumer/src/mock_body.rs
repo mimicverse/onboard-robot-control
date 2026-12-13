@@ -165,7 +165,7 @@ impl MockBody {
         tx.generation.get() == self.generation
             && self
                 .retired_through
-                .is_some_and(|wm| tx.request.get() <= wm)
+                .is_some_and(|through| tx.request.get() <= through)
     }
 
     fn sample_batch(&self, ids: Option<&[u8]>) -> Batch {
@@ -182,11 +182,16 @@ impl MockBody {
                         axis.id,
                         Ok(Feedback {
                             torque_enabled: axis.torque_enabled,
+                            torque_verified_at: Some(now),
                             alarm: false,
                             first_observed_at: started_at,
                             last_observed_at: now,
                             position_rad: Some(axis.position_rad),
                             velocity_rad_per_s: Some(0.0),
+                            current_a: None,
+                            voltage_v: None,
+                            temperature_c: None,
+                            status_flags: None,
                         }),
                     )
                 } else {
@@ -356,11 +361,40 @@ impl JointControl for MockBody {
                 Err(io::ErrorKind::NotFound.into())
             };
         };
-        if !matches!(orig.command, JointCommand::Positions(_)) {
-            return Err(invalid("only position receipts can retire"));
+        if !matches!(orig.command, JointCommand::Positions(_))
+            || orig.receipt.axes.is_empty()
+            || !orig.receipt.axes.iter().all(|axis| {
+                matches!(
+                    axis.adoption,
+                    Adoption::Adopted | Adoption::AlreadySatisfied
+                ) && axis.observed_at <= orig.deadline
+            })
+        {
+            return Err(invalid("Only confirmed position cycle receipts can retire"));
         }
-        if transaction.generation.get() == self.generation && !self.cycle_retired(transaction) {
-            self.retired_through = Some(transaction.request.get());
+        let current = transaction.generation.get() == self.generation;
+        let crossed_cycle = current
+            && self.shared.lock().unwrap().active_generation == Some(transaction.generation.get())
+            && self.cycle.as_ref().is_some_and(|c| {
+                c.transaction.generation == transaction.generation
+                    && c.transaction.request <= transaction.request
+            });
+        if crossed_cycle
+            && self
+                .cycle
+                .as_ref()
+                .is_some_and(|c| Instant::now() < c.deadline)
+        {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        if current {
+            self.retired_through =
+                Some(self.retired_through.map_or(transaction.request.get(), |w| {
+                    w.max(transaction.request.get())
+                }));
+            if crossed_cycle {
+                self.cycle = None;
+            }
         }
         self.originals.remove(&transaction);
         Ok(())
@@ -470,5 +504,214 @@ impl JointControl for MockBody {
             },
         );
         Ok(receipt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use onboard_hardware_sdk::RequestNumber;
+    use std::time::Duration;
+
+    fn tx(generation: Generation, number: u64) -> Transaction {
+        Transaction {
+            generation,
+            request: RequestNumber(number),
+        }
+    }
+
+    #[test]
+    fn unconfirmed_or_late_position_receipts_cannot_retire_and_preserve_watermark() {
+        let mut body = MockBody::new(&[(17, "shoulder", -0.25, 0.25)]);
+        let deadline = || Instant::now() + Duration::from_secs(2);
+        let generation = body.acquire(deadline()).unwrap();
+
+        let hold_tx = tx(generation, 1);
+        let hold_end = deadline();
+        let _ = body.read_cycle(hold_tx, &[], hold_end).unwrap();
+        let hold_rcpt = body
+            .submit_guarded(hold_tx, JointCommand::HoldAndEnable, hold_end, || Ok(()))
+            .unwrap();
+        assert_eq!(hold_rcpt.axes[0].adoption, Adoption::Adopted);
+        assert_eq!(
+            body.retire_cycle_receipt(hold_tx).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(body.query(hold_tx).is_some());
+        assert_eq!(body.retired_through, None);
+
+        // Skip request 2 and submit an out-of-limit Positions target on request 3
+        // so MockBody records a NotSent / NotAdopted receipt.
+        let skipped_tx = tx(generation, 2);
+        let failed_tx = tx(generation, 3);
+        let failed_end = deadline();
+        let _ = body.read_cycle(failed_tx, &[], failed_end).unwrap();
+        let failed_rcpt = body
+            .submit_guarded(
+                failed_tx,
+                JointCommand::Positions(vec![Goal {
+                    id: 17,
+                    position_rad: 1.0,
+                }]),
+                failed_end,
+                || Ok(()),
+            )
+            .unwrap();
+        assert_eq!(failed_rcpt.axes[0].transmission, Transmission::NotSent);
+        assert_eq!(failed_rcpt.axes[0].adoption, Adoption::NotAdopted);
+        assert_eq!(
+            body.retire_cycle_receipt(failed_tx).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            body.query(failed_tx).unwrap().axes[0].adoption,
+            Adoption::NotAdopted
+        );
+        assert_eq!(body.retired_through, None);
+
+        // Because retirement was rejected, skipped request 2 is NOT retired.
+        let _ = body.read_cycle(skipped_tx, &[], deadline()).unwrap();
+        body.discard_cycle(skipped_tx);
+
+        // A confirmed-adoption receipt observed AFTER its deadline must also be rejected.
+        let late_tx = tx(generation, 4);
+        let late_end = deadline();
+        let _ = body.read_cycle(late_tx, &[], late_end).unwrap();
+        let _ = body
+            .submit_guarded(
+                late_tx,
+                JointCommand::Positions(vec![Goal {
+                    id: 17,
+                    position_rad: 0.1,
+                }]),
+                late_end,
+                || Ok(()),
+            )
+            .unwrap();
+        body.originals.get_mut(&late_tx).unwrap().receipt.axes[0].observed_at =
+            late_end + Duration::from_millis(1);
+        assert_eq!(
+            body.retire_cycle_receipt(late_tx).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(body.query(late_tx).is_some());
+        assert_eq!(body.retired_through, None);
+
+        // Retiring a genuinely confirmed Positions receipt advances the watermark across
+        // skipped numbers, preserves earlier unretired failure receipts, guards live crossed
+        // prepared cycles with WouldBlock, and enforces post-revoke / post-takeover semantics.
+        let skipped_before_ok = tx(generation, 5);
+        let ok_tx = tx(generation, 6);
+        let ok_end = deadline();
+        let _ = body.read_cycle(ok_tx, &[], ok_end).unwrap();
+        let ok_rcpt = body
+            .submit_guarded(
+                ok_tx,
+                JointCommand::Positions(vec![Goal {
+                    id: 17,
+                    position_rad: 0.12,
+                }]),
+                ok_end,
+                || Ok(()),
+            )
+            .unwrap();
+        assert_eq!(ok_rcpt.axes[0].adoption, Adoption::Adopted);
+        assert!(ok_rcpt.axes[0].observed_at <= ok_end);
+
+        // Crossed live prepared cycle (req 5 <= req 6) blocks retirement with WouldBlock.
+        let _ = body.read_cycle(skipped_before_ok, &[], deadline()).unwrap();
+        assert_eq!(
+            body.retire_cycle_receipt(ok_tx).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        body.discard_cycle(skipped_before_ok);
+
+        // Higher prepared cycle (req 7 > req 6) stays intact across retirement of req 6.
+        let higher_tx = tx(generation, 7);
+        let higher_end = deadline();
+        let _ = body.read_cycle(higher_tx, &[], higher_end).unwrap();
+        body.retire_cycle_receipt(ok_tx).unwrap();
+        assert_eq!(body.retired_through, Some(6));
+        assert!(body.query(ok_tx).is_none());
+        assert!(body.query(failed_tx).is_some());
+        assert_eq!(
+            body.read_cycle(skipped_before_ok, &[], deadline())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            body.submit_guarded(
+                skipped_before_ok,
+                JointCommand::Positions(vec![Goal {
+                    id: 17,
+                    position_rad: 0.12,
+                }]),
+                deadline(),
+                || Ok(()),
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        let higher_rcpt = body
+            .submit_guarded(
+                higher_tx,
+                JointCommand::Positions(vec![Goal {
+                    id: 17,
+                    position_rad: 0.14,
+                }]),
+                higher_end,
+                || Ok(()),
+            )
+            .unwrap();
+        assert_eq!(higher_rcpt.axes[0].adoption, Adoption::Adopted);
+
+        // Post-revoke before takeover: retired/skipped numbers stay AlreadyExists; fresh
+        // numbers above watermark fail generation gate (PermissionDenied).
+        body.revoke(generation, deadline()).unwrap();
+        assert_eq!(
+            body.read_cycle(skipped_before_ok, &[], deadline())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            body.submit_guarded(
+                skipped_before_ok,
+                JointCommand::Positions(vec![Goal {
+                    id: 17,
+                    position_rad: 0.12,
+                }]),
+                deadline(),
+                || Ok(()),
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        body.retire_cycle_receipt(skipped_before_ok).unwrap();
+        assert_eq!(
+            body.read_cycle(tx(generation, 99), &[], deadline())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        // Post-takeover: watermark resets and stale generation returns PermissionDenied / NotFound.
+        let next_gen = body.acquire(deadline()).unwrap();
+        assert_ne!(next_gen, generation);
+        assert_eq!(
+            body.read_cycle(skipped_before_ok, &[], deadline())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            body.retire_cycle_receipt(skipped_before_ok)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
     }
 }

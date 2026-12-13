@@ -26,6 +26,10 @@ impl BodyFeedback {
     pub fn publish(&self, sample: Option<BodyObservation>) -> io::Result<()> {
         self.0.publish(sample)
     }
+
+    pub(crate) fn into_core(self) -> Arc<CoreBodyFeedback> {
+        self.0
+    }
 }
 
 /// The loaded evaluator and the storage it requires for one policy instance.

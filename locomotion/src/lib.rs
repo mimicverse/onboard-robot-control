@@ -5,14 +5,14 @@
 
 mod completion;
 mod engine;
+pub mod multi_input;
 mod onnx;
+pub mod startup;
 mod transition;
 
 pub use crate::completion::SettlingLimits;
 use crate::engine::Engine;
-pub use crate::transition::{
-    ActiveMotionAngularSpeed, TransitionDirection, TransitionLimits, TransitionSource,
-};
+pub use crate::transition::{TransitionDirection, TransitionLimits, TransitionSource};
 use onboard_robot_control_sdk::{
     ActuationPhase, BodyObservation, ControlPolicy, FragmentOutput, JointFeedback, MotionStage,
     PolicyObservation, PolicyReference, PolicySnapshot, PolicyState, PrefixRequirement,
@@ -282,6 +282,7 @@ fn prepare(
         inference_threads,
         transition.as_ref(),
     )?;
+    let is_transition = transition.is_some();
     Ok((
         LocomotionPolicy {
             digest: manifest.sha256.clone(),
@@ -291,6 +292,10 @@ fn prepare(
             terminal: None,
             completion: None,
             delay_actor_body_one_tick: false,
+            delay_joint_velocity_one_tick: is_transition,
+            imu_median_filter: false,
+            reject_out_of_bounds_action: false,
+            startup: None,
             home_ramp: None,
             min_home_gravity_alignment: None,
             engine: Arc::new(Mutex::new(engine)),
@@ -518,6 +523,10 @@ pub struct LocomotionPolicy {
     terminal: Option<TerminalGoal>,
     completion: Option<Arc<completion::Completion>>,
     delay_actor_body_one_tick: bool,
+    delay_joint_velocity_one_tick: bool,
+    imu_median_filter: bool,
+    reject_out_of_bounds_action: bool,
+    startup: Option<Arc<startup::StartupProfile>>,
     home_ramp: Option<HomeRamp>,
     min_home_gravity_alignment: Option<f64>,
     engine: Arc<Mutex<Engine>>,
@@ -568,6 +577,55 @@ impl LocomotionPolicy {
     pub fn with_actor_body_delay(mut self, enabled: bool) -> Self {
         self.delay_actor_body_one_tick = enabled;
         self
+    }
+
+    /// Control whether joint velocities in the actor observation use 1-tick delay (`true`, legacy sim)
+    /// or current-tick measured velocities (`false`, real-hardware quadruped/bipedal policies).
+    pub fn with_joint_velocity_delay(mut self, enabled: bool) -> Self {
+        self.delay_joint_velocity_one_tick = enabled;
+        self
+    }
+
+    /// Enable the causal 3-sample median filter on IMU angular velocity and projected gravity.
+    pub fn with_imu_median_filter(mut self, enabled: bool) -> Self {
+        self.imu_median_filter = enabled;
+        self
+    }
+
+    /// Reject policy actions that exceed bound joint limits instead of clamping them.
+    pub fn with_reject_out_of_bounds_action(mut self, enabled: bool) -> Self {
+        self.reject_out_of_bounds_action = enabled;
+        self
+    }
+
+    /// Bind a startup/prone/supine admission profile qualified at policy entry.
+    pub fn with_startup_profile(mut self, profile: startup::StartupProfile) -> io::Result<Self> {
+        if profile.start_rows.is_empty() {
+            return Err(invalid(
+                "startup profile requires at least one qualified reference row",
+            ));
+        }
+        for row in &profile.start_rows {
+            if !row.start_positions_rad.iter().all(|v| v.is_finite())
+                || row
+                    .reset_joint_targets_rad
+                    .is_some_and(|targets| !targets.iter().all(|v| v.is_finite()))
+            {
+                return Err(invalid("startup reference positions must be finite"));
+            }
+            let norm = squared_norm(row.reference_gravity).sqrt();
+            if !norm.is_finite() || norm <= 1e-6 {
+                return Err(invalid(
+                    "startup reference gravity must be finite and non-zero",
+                ));
+            }
+        }
+        self.startup = Some(Arc::new(profile));
+        Ok(self)
+    }
+
+    pub fn startup_profile(&self) -> Option<&startup::StartupProfile> {
+        self.startup.as_deref()
     }
 
     pub fn bind_velocity_orientation(&mut self, minimum_alignment: f64) -> io::Result<()> {
@@ -683,7 +741,7 @@ impl LocomotionPolicy {
         let motion = self
             .motion
             .as_ref()
-            .filter(|motion| !motion.reverse)
+            .filter(|motion| !motion.is_reverse())
             .ok_or_else(missing)?;
         if self.terminal.is_some() {
             return Err(invalid(
@@ -706,7 +764,7 @@ impl LocomotionPolicy {
         let motion = self
             .motion
             .as_ref()
-            .filter(|motion| motion.reverse)
+            .filter(|motion| motion.is_reverse())
             .ok_or_else(missing)?;
         let settling = settling.qualify(motion.schedule.period, motion.tail)?;
         if self.terminal.is_some()
@@ -733,13 +791,19 @@ impl LocomotionPolicy {
         let entry = receiver.walk_entry.ok_or_else(missing)?;
         self.completion = Some(Arc::new(completion::Completion::ReceiverHandoff(
             completion::ReceivingPolicy {
-                axes: Arc::clone(&receiver.axes),
+                config: completion::ReceiverConfig {
+                    axes: Arc::clone(&receiver.axes),
+                    entry,
+                    min_gravity_alignment: receiver
+                        .min_home_gravity_alignment
+                        .ok_or_else(missing)?,
+                    settling,
+                    bipedal_joint_error_rad,
+                    blend: duration,
+                    delay_actor_body_one_tick: receiver.delay_actor_body_one_tick,
+                    delay_joint_velocity_one_tick: receiver.delay_joint_velocity_one_tick,
+                },
                 engine: Arc::clone(&receiver.engine),
-                entry,
-                min_gravity_alignment: receiver.min_home_gravity_alignment.ok_or_else(missing)?,
-                settling,
-                bipedal_joint_error_rad,
-                blend: duration,
             },
         )));
         Ok(())
@@ -816,6 +880,8 @@ impl LocomotionPolicy {
             motion: self.motion.clone(),
             previous: None,
             delay_actor_body_one_tick: self.delay_actor_body_one_tick,
+            delay_joint_velocity_one_tick: self.delay_joint_velocity_one_tick,
+            imu_filter: self.imu_median_filter.then(ImuMedian3::default),
             completion: self.completion.clone(),
             completion_state: completion::CompletionState::default(),
             orientation: self.walk_entry.zip(self.min_home_gravity_alignment),
@@ -886,10 +952,18 @@ impl ControlPolicy for LocomotionPolicy {
         self.axes
             .iter()
             .map(|axis| {
+                let bounds = axis.bounds?;
+                let hold_target_rad = axis.reset_target.unwrap_or(f64::from(axis.home));
+                if !hold_target_rad.is_finite()
+                    || !(bounds[0]..=bounds[1]).contains(&hold_target_rad)
+                {
+                    return None;
+                }
                 Some(onboard_robot_control_sdk::PoweredEntryAxis {
                     joint: axis.body.clone(),
                     position_rad: axis.entry.unwrap_or(f64::from(axis.home)),
-                    limits_rad: axis.bounds?,
+                    hold_target_rad,
+                    limits_rad: bounds,
                     tolerance_rad,
                 })
             })
@@ -897,6 +971,36 @@ impl ControlPolicy for LocomotionPolicy {
     }
 
     fn qualify_entry(&self, feedback: &dyn JointFeedback, body: BodyObservation) -> io::Result<()> {
+        if let Some(profile) = self.startup.as_deref() {
+            if feedback.joint_count() != ACTIONS {
+                return Err(missing());
+            }
+            let mut measured = [0.0; ACTIONS];
+            let mut limits = [[0.0; 2]; ACTIONS];
+            for (index, axis) in self.axes.iter().enumerate() {
+                let sample = feedback.sample(index).ok_or_else(missing)?;
+                if sample.joint != axis.body {
+                    return Err(invalid(
+                        "startup entry joints differ from the bound joint layout",
+                    ));
+                }
+                measured[index] = sample.position_rad;
+                limits[index] = axis.bounds.ok_or_else(missing)?;
+            }
+            let report = startup::evaluate_startup_entry(
+                profile,
+                &measured,
+                None,
+                body.projected_gravity,
+                &limits,
+            )?;
+            if !report.entry_ready() {
+                return Err(invalid(
+                    "startup entry pose or orientation is outside the qualified window",
+                ));
+            }
+            return Ok(());
+        }
         if let Some(motion) = &self.motion {
             return qualify_transition_entry(motion, &self.axes, feedback, body);
         }
@@ -997,9 +1101,14 @@ impl ControlPolicy for LocomotionPolicy {
                     for ((position, source), incoming) in positions
                         .iter_mut()
                         .zip(self.axes.iter())
-                        .zip(receiver.axes.iter())
+                        .zip(receiver.config.axes.iter())
                     {
-                        *position = shared_target(source, incoming, &action)?;
+                        *position = shared_target(
+                            source,
+                            incoming,
+                            &action,
+                            self.reject_out_of_bounds_action,
+                        )?;
                     }
                     return Ok(());
                 }
@@ -1038,6 +1147,14 @@ impl ControlPolicy for LocomotionPolicy {
                 return Err(missing());
             }
             let target = f64::from(target);
+            if self.reject_out_of_bounds_action
+                && let Some([low, high]) = axis.bounds
+                && !(low..=high).contains(&target)
+            {
+                return Err(invalid(
+                    "policy target exceeded bound joint limits without clamping",
+                ));
+            }
             *position = axis
                 .bounds
                 .map_or(target, |[low, high]| target.clamp(low, high));
@@ -1058,10 +1175,10 @@ impl ControlPolicy for LocomotionPolicy {
             if let Some((receiver, action)) = &receiver
                 && let MotionStage::ReceiverBlend { weight } = snapshot.stage
             {
-                let incoming = &receiver.axes[index];
+                let incoming = &receiver.config.axes[index];
                 let [low, high] = incoming.bounds.ok_or_else(missing)?;
                 let start = (*position).clamp(low, high);
-                let goal = shared_target(axis, incoming, action)?;
+                let goal = shared_target(axis, incoming, action, self.reject_out_of_bounds_action)?;
                 *position = start + weight * (goal - start);
             }
             if self.motion.is_some() {
@@ -1077,12 +1194,35 @@ struct EntryHistory {
     velocity: [f64; ACTIONS],
 }
 
+#[derive(Clone, Copy, Default)]
+struct ImuMedian3 {
+    history: Option<([f64; POSITION], [f64; POSITION])>,
+}
+
+impl ImuMedian3 {
+    fn apply(&mut self, sample: [f64; POSITION]) -> [f64; POSITION] {
+        if !sample.iter().all(|v| v.is_finite()) {
+            return sample;
+        }
+        let (prev2, prev1) = self.history.unwrap_or((sample, sample));
+        let filtered = std::array::from_fn(|i| median3(prev2[i], prev1[i], sample[i]));
+        self.history = Some((prev1, sample));
+        filtered
+    }
+}
+
+fn median3(a: f64, b: f64, c: f64) -> f64 {
+    a.max(b).min(a.min(b).max(c))
+}
+
 struct History {
     entry: Option<EntryHistory>,
     axes: Arc<[Axis; ACTIONS]>,
     motion: Option<Arc<transition::Motion>>,
     previous: Option<(u64, [f64; ACTIONS], [f64; POSITION])>,
     delay_actor_body_one_tick: bool,
+    delay_joint_velocity_one_tick: bool,
+    imu_filter: Option<ImuMedian3>,
     home_ramp: Option<HomeRampState>,
     completion: Option<Arc<completion::Completion>>,
     completion_state: completion::CompletionState,
@@ -1094,14 +1234,26 @@ fn snapshot_words(home_ramp: bool, completion: Option<&completion::Completion>) 
     OBSERVATIONS + ramp_words + completion.map_or(0, completion::Completion::words)
 }
 
-fn shared_target(source: &Axis, incoming: &Axis, action: &[f32; ACTIONS]) -> io::Result<f64> {
+fn shared_target(
+    source: &Axis,
+    incoming: &Axis,
+    action: &[f32; ACTIONS],
+    reject_out_of_bounds: bool,
+) -> io::Result<f64> {
     let [low, high] = source.bounds.ok_or_else(missing)?;
     let [incoming_low, incoming_high] = incoming.bounds.ok_or_else(missing)?;
     let target = f64::from(action[incoming.action] * incoming.scale + incoming.offset);
     if !target.is_finite() {
         return Err(missing());
     }
-    Ok(target.clamp(low.max(incoming_low), high.min(incoming_high)))
+    let effective_low = low.max(incoming_low);
+    let effective_high = high.min(incoming_high);
+    if reject_out_of_bounds && !(effective_low..=effective_high).contains(&target) {
+        return Err(invalid(
+            "policy target exceeded bound joint limits without clamping",
+        ));
+    }
+    Ok(target.clamp(effective_low, effective_high))
 }
 
 impl PolicyState for History {
@@ -1135,12 +1287,19 @@ impl PolicyState for History {
                 let command = motion.command(elapsed);
                 if first {
                     qualify_transition_entry(motion, &self.axes, observation.feedback, body)?;
-                } else if !self.completion_state.receiver_active()
-                    && !motion.qualifies(body, command[1], elapsed)
-                {
-                    return Err(invalid(
-                        "transition body feedback is outside the qualified window",
-                    ));
+                } else {
+                    if !motion.angular_speed_within_tracking_limit(body) {
+                        return Err(invalid(
+                            "transition body angular velocity exceeded tracking limit",
+                        ));
+                    }
+                    if !self.completion_state.receiver_active()
+                        && !motion.qualifies(body, command[1], elapsed)
+                    {
+                        return Err(invalid(
+                            "transition body feedback is outside the qualified window",
+                        ));
+                    }
                 }
                 command.map(f64::from)
             }
@@ -1152,6 +1311,9 @@ impl PolicyState for History {
         let mut actor_body = [0.0; POSITION];
         actor_body[..3].copy_from_slice(&body.angular_velocity_rad_per_s);
         actor_body[3..].copy_from_slice(&body.projected_gravity);
+        if let Some(filter) = &mut self.imu_filter {
+            actor_body = filter.apply(actor_body);
+        }
         let mut velocities = [0.0; ACTIONS];
         let powered_entry = self.entry.take();
         let mut entry_action = powered_entry
@@ -1195,7 +1357,11 @@ impl PolicyState for History {
         } else {
             &actor_body
         });
-        snapshot[VELOCITY..HISTORY].copy_from_slice(&velocity);
+        snapshot[VELOCITY..HISTORY].copy_from_slice(if self.delay_joint_velocity_one_tick {
+            &velocity
+        } else {
+            &velocities
+        });
         let action = match observation.previous_action {
             Some(action) => action.try_into().map_err(|_| missing())?,
             None if self.motion.is_none() || first => &entry_action,
@@ -1214,6 +1380,9 @@ impl PolicyState for History {
                     observation,
                     axes: &self.axes,
                     velocities: &velocities,
+                    previous_velocities: &velocity,
+                    actor_body: &actor_body,
+                    previous_body: &previous_body,
                 },
                 completion_snapshot,
             );
@@ -1241,18 +1410,12 @@ impl PolicyState for History {
             }
         }
         if let Some((entry, minimum_alignment)) = self.orientation {
-            let alignment = body
-                .projected_gravity
-                .into_iter()
-                .zip(entry.projected_gravity)
-                .map(|(actual, target)| actual * target)
-                .sum::<f64>();
             let minimum = if matches!(stage, MotionStage::HomeRamp { .. }) {
                 entry.gravity_error_rad.cos()
             } else {
                 minimum_alignment
             };
-            if !alignment.is_finite() || alignment < minimum {
+            if !gravity_aligned(body.projected_gravity, entry.projected_gravity, minimum) {
                 return Err(invalid(
                     "Velocity policy orientation guard stopped the action",
                 ));
@@ -1260,6 +1423,16 @@ impl PolicyState for History {
         }
         Ok(stage)
     }
+}
+
+pub(crate) fn gravity_aligned(actual: [f64; 3], target: [f64; 3], min_cos: f64) -> bool {
+    let norm = squared_norm(actual).sqrt();
+    let dot = actual
+        .into_iter()
+        .zip(target)
+        .map(|(a, b)| a * b)
+        .sum::<f64>();
+    norm.is_finite() && norm > 0.0 && dot.is_finite() && dot >= norm * min_cos
 }
 
 fn squared_norm(vector: [f64; 3]) -> f64 {
@@ -1403,5 +1576,121 @@ mod tests {
             );
             assert_eq!(axis.bounds, Some([0.1, 0.2]));
         }
+    }
+
+    #[test]
+    fn joint_velocity_delay_toggle_controls_actor_velocity_slot() {
+        use super::{ACTIONS, History, OBSERVATIONS, VELOCITY, completion};
+        use onboard_robot_control_sdk::{
+            BodyObservation, JointFeedback, PolicyObservation, PolicyState, Sample,
+        };
+        use std::{sync::Arc, time::Instant};
+
+        struct FixedFeedback {
+            pos: f64,
+            vel: f64,
+            at: Instant,
+        }
+        impl JointFeedback for FixedFeedback {
+            fn joint_count(&self) -> usize {
+                ACTIONS
+            }
+            fn sample(&self, _index: usize) -> Option<Sample<'_>> {
+                Some(Sample {
+                    joint: "j",
+                    position_rad: self.pos,
+                    velocity_rad_per_s: Some(self.vel),
+                    first_observed: self.at,
+                    last_observed: self.at,
+                })
+            }
+        }
+
+        let axes: Arc<[Axis; ACTIONS]> = Arc::new(std::array::from_fn(|i| Axis {
+            body: format!("j{i}"),
+            position: i,
+            velocity: i,
+            action: i,
+            home: 0.0,
+            offset: 0.0,
+            scale: 1.0,
+            bounds: Some([-1.0, 1.0]),
+            entry: None,
+            bipedal_home: None,
+            reset_target: None,
+        }));
+        let now = Instant::now();
+        let body = Some(BodyObservation {
+            first_observed: now,
+            last_observed: now,
+            angular_velocity_rad_per_s: [0.0; 3],
+            projected_gravity: [0.0, 0.0, -1.0],
+            orientation_wxyz: None,
+        });
+        let zero_cmd = PolicyReference::Walk(BodyVelocity {
+            forward_m_per_s: 0.0,
+            lateral_m_per_s: 0.0,
+            yaw_rad_per_s: 0.0,
+        });
+        let run_two_ticks = |delay_vel: bool| -> [f64; OBSERVATIONS] {
+            let mut history = History {
+                entry: None,
+                axes: Arc::clone(&axes),
+                motion: None,
+                previous: None,
+                delay_actor_body_one_tick: false,
+                delay_joint_velocity_one_tick: delay_vel,
+                imu_filter: None,
+                home_ramp: None,
+                completion: None,
+                completion_state: completion::CompletionState::default(),
+                orientation: None,
+            };
+            let mut snap = [0.0; OBSERVATIONS];
+            let prev_action = [0.0; ACTIONS];
+            for (seq, vel) in [(0u64, 0.25f64), (1u64, 1.75f64)] {
+                let fb = FixedFeedback {
+                    pos: 0.0,
+                    vel,
+                    at: now,
+                };
+                let obs = PolicyObservation {
+                    sequence: seq,
+                    reference: zero_cmd,
+                    feedback: &fb,
+                    body,
+                    adopted: &[],
+                    previous_action: Some(&prev_action),
+                    previous_targets_rad: &[],
+                    cutoff: now,
+                    deadline: now,
+                };
+                history.advance(obs, &mut snap).unwrap();
+            }
+            snap
+        };
+
+        let delayed = run_two_ticks(true);
+        assert_eq!(delayed[VELOCITY], 0.25);
+
+        let immediate = run_two_ticks(false);
+        assert_eq!(immediate[VELOCITY], 1.75);
+    }
+
+    #[test]
+    fn imu_median3_seeds_from_first_sample_and_rejects_single_tick_spike() {
+        use super::ImuMedian3;
+
+        let mut filter = ImuMedian3::default();
+        let first = [0.1, -0.2, 0.3, 0.0, 0.0, -1.0];
+        assert_eq!(filter.apply(first), first);
+
+        // Single-tick spike on gyro X and gravity Z is completely rejected by the 3-sample median.
+        let spike = [9.9, -0.2, 0.3, 0.0, 0.0, 0.8];
+        assert_eq!(filter.apply(spike), first);
+
+        // Next normal sample restores clean state without corrupting gravity normalization.
+        let next = [0.2, -0.1, 0.4, 0.05, -0.05, -0.99];
+        assert_eq!(filter.apply(next), [0.2, -0.2, 0.3, 0.0, 0.0, -0.99]);
     }
 }

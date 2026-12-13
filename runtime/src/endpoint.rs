@@ -103,6 +103,11 @@ impl Listeners {
         self.startup.set(State::Running);
     }
 
+    pub fn stop(&self) {
+        self.startup.set(State::Stopping);
+        let _ = self.wake.shutdown(Shutdown::Write);
+    }
+
     pub fn accept<'scope>(
         &self,
         scope: &'scope Scope<'scope, '_>,
@@ -140,8 +145,7 @@ impl Listeners {
 
 impl Drop for Listeners {
     fn drop(&mut self) {
-        self.startup.set(State::Stopping);
-        let _ = self.wake.shutdown(Shutdown::Write);
+        self.stop();
     }
 }
 
@@ -179,25 +183,47 @@ fn accept<'scope>(
         }
         let peer = match listener.accept() {
             Ok((peer, _)) => peer,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-            Err(error) => return Err(error),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::Interrupted
+                        | io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => {
+                eprintln!("control endpoint accept failed: {error}");
+                thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            }
         };
         let connection = {
-            let mut live = sessions.lock().unwrap();
+            let mut live = sessions.lock().unwrap_or_else(|e| e.into_inner());
             if live.len() >= max_connections {
                 continue;
             }
-            let wake = peer.try_clone()?;
+            let wake = match peer.try_clone() {
+                Ok(wake) => wake,
+                Err(error) => {
+                    eprintln!("control endpoint clone failed: {error}");
+                    continue;
+                }
+            };
             let fd = wake.as_raw_fd();
             live.insert(fd, wake);
             Connection { sessions, fd }
         };
-        thread::Builder::new().spawn_scoped(scope, move || {
+        if let Err(error) = thread::Builder::new().spawn_scoped(scope, move || {
             let _connection = connection;
             if let Err(error) = run(peer) {
                 eprintln!("control endpoint: {error}");
             }
-        })?;
+        }) {
+            eprintln!("control endpoint worker spawn failed: {error}");
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 }
 
@@ -208,6 +234,9 @@ struct Connection<'a> {
 
 impl Drop for Connection<'_> {
     fn drop(&mut self) {
-        self.sessions.lock().unwrap().remove(&self.fd);
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.fd);
     }
 }

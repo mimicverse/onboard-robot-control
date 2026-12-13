@@ -10,8 +10,8 @@ import numpy as np
 
 
 _COUNTS_PER_RAD = 4096.0 / (2.0 * pi)
-_ENCODER_MIN = -2048
-_ENCODER_MAX = 2047
+_ENCODER_MIN = -32768
+_ENCODER_MAX = 32767
 _PWM_MAX = 1000
 _P_SHIFT_DIV = 4
 _D_SHIFT_DIV = 8
@@ -81,8 +81,8 @@ def _trunc_div(values: np.ndarray, divisor: int) -> np.ndarray:
 
 def _deadzone_counts(target_rad: np.ndarray, position_rad: np.ndarray, deadzone: int) -> np.ndarray:
     raw = (
-        np.clip(np.rint(target_rad * _COUNTS_PER_RAD).astype(np.int64), _ENCODER_MIN, _ENCODER_MAX)
-        - np.clip(np.rint(position_rad * _COUNTS_PER_RAD).astype(np.int64), _ENCODER_MIN, _ENCODER_MAX)
+        np.clip(np.rint(target_rad * _COUNTS_PER_RAD), _ENCODER_MIN, _ENCODER_MAX).astype(np.int64)
+        - np.clip(np.rint(position_rad * _COUNTS_PER_RAD), _ENCODER_MIN, _ENCODER_MAX).astype(np.int64)
     )
     if deadzone <= 0:
         return raw
@@ -266,8 +266,10 @@ class MujocoDrive:
         self._model = model
         self._data = data
         self._count = len(self.joint_names)
-        self._kp_base = float(self._params.kp_gain)
-        self._kp_scale = 1.0
+        self._kp_base = round(self._params.kp_gain)
+        self._kd_base = round(self._params.kd_gain)
+        self._kp_gain = self._kp_base
+        self._kd_gain = self._kd_base
 
         self._qpos_ids = np.empty(self._count, dtype=np.int64)
         self._dof_ids = np.empty(self._count, dtype=np.int64)
@@ -313,13 +315,27 @@ class MujocoDrive:
         self._d_counter = 0
         self._fresh_after_reset = True
 
-    def set_gains(self, *, kp_scale: float | None = None) -> None:
-        p = self._kp_scale if kp_scale is None else _nonnegative_number("kp_scale", kp_scale)
-        _whole_gain_step("kp_gain", self._kp_base * p, 254)
-        self._kp_scale = p
+    def set_gains(self, *, kp_gain: int | None = None, kd_gain: int | None = None) -> None:
+        kp = self._kp_gain if kp_gain is None else round(_whole_gain_step("kp_gain", kp_gain, 254))
+        kd = self._kd_gain if kd_gain is None else round(_whole_gain_step("kd_gain", kd_gain, 254))
+        self._kp_gain = kp
+        self._kd_gain = kd
+
+    def update_parameters(self, *, kp_gain: int, kd_gain: int, vin: float) -> ActuatorParameters:
+        """Update live actuator gains and supply voltage while preserving controller history."""
+        updated = configure_actuator(self._params, kp_gain=kp_gain, kd_gain=kd_gain, vin=vin)
+        self._params = updated
+        self._kp_base = round(updated.kp_gain)
+        self._kd_base = round(updated.kd_gain)
+        self._kp_gain = self._kp_base
+        self._kd_gain = self._kd_base
+        stall = updated.nominal_stall_torque_nm()
+        self._model.actuator_forcerange[self._ctrl_ids] = (-stall, stall)
+        return updated
 
     def reset_gains(self) -> None:
-        self.set_gains(kp_scale=1.0)
+        self._kp_gain = self._kp_base
+        self._kd_gain = self._kd_base
 
     def read_feedback(self) -> JointFeedback:
         q = self._data.qpos[self._qpos_ids].copy()
@@ -363,8 +379,8 @@ class MujocoDrive:
                 self._prev_error = err.copy()
                 self._d_counter = 0
 
-        kp = round(self._kp_base * self._kp_scale)
-        kd = round(self._params.kd_gain)
+        kp = self._kp_gain
+        kd = self._kd_gain
         p_term = _trunc_div(_wrap_i32(kp * err), _P_SHIFT_DIV)
         d_term = _trunc_div(_wrap_i32(kd * self._diff), _D_SHIFT_DIV)
         pwm = _wrap_i32(p_term + d_term)

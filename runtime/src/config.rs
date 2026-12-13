@@ -93,13 +93,13 @@ impl<Mode, Device> HostControl for Control<Mode, Device> {
     }
 }
 
-pub(super) enum BodyHostControl<Policy, Setup> {
-    Motion(Control<BodyModeInput<Policy>, BodyDevice<Setup>>),
-    Observation(ObserverControl),
+pub(super) enum BodyHostControl<Policy, Setup, BodySource> {
+    Motion(Box<Control<BodyModeInput<Policy>, BodyDevice<Setup>>>),
+    Observation(ObserverControl<BodySource>),
 }
 
-impl<'de, Policy: DeserializeOwned, Setup: DeserializeOwned> Deserialize<'de>
-    for BodyHostControl<Policy, Setup>
+impl<'de, Policy: DeserializeOwned, Setup: DeserializeOwned, BodySource: DeserializeOwned>
+    Deserialize<'de> for BodyHostControl<Policy, Setup, BodySource>
 {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
@@ -113,13 +113,13 @@ impl<'de, Policy: DeserializeOwned, Setup: DeserializeOwned> Deserialize<'de>
         if authority.observation_only.is_some() {
             serde_json::from_str(value.get()).map(Self::Observation)
         } else {
-            serde_json::from_str(value.get()).map(Self::Motion)
+            serde_json::from_str(value.get()).map(|control| Self::Motion(Box::new(control)))
         }
         .map_err(serde::de::Error::custom)
     }
 }
 
-impl<Policy, Setup> HostControl for BodyHostControl<Policy, Setup> {
+impl<Policy, Setup, BodySource> HostControl for BodyHostControl<Policy, Setup, BodySource> {
     fn observation_readers(&self) -> usize {
         match self {
             Self::Motion(control) => control.observation_readers,
@@ -134,15 +134,26 @@ impl<Policy, Setup> HostControl for BodyHostControl<Policy, Setup> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ObserverControl {
+pub(super) struct ObserverBodyFeedback<Source> {
+    pub(super) source: Source,
+    pub(super) max_age: Duration,
+    pub(super) max_span: Duration,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[serde(bound(deserialize = "Source: Deserialize<'de>"))]
+pub(super) struct ObserverControl<Source> {
     observation_only: bool,
     pub(super) identity: String,
     pub(super) observation_readers: NonZeroUsize,
     pub(super) max_feedback_age: Duration,
     pub(super) max_sample_span: Duration,
+    #[serde(default = "Option::default")]
+    pub(super) body_feedback: Option<ObserverBodyFeedback<Source>>,
 }
 
-impl ObserverControl {
+impl<Source> ObserverControl<Source> {
     pub(super) fn timing(&self, sampling: StandbySampling) -> io::Result<crate::BodyStandbyTiming> {
         if !self.observation_only
             || self.identity.trim().is_empty()
@@ -157,6 +168,27 @@ impl ObserverControl {
             max_sample_span: self.max_sample_span,
         })
     }
+
+    pub(super) fn validate_body_feedback(&self, requested: bool) -> io::Result<()> {
+        match (&self.body_feedback, requested) {
+            (Some(body), true) => {
+                if body.max_age.is_zero()
+                    || body.max_span.is_zero()
+                    || Instant::now().checked_add(body.max_age).is_none()
+                {
+                    return Err(invalid("invalid observation-only body_feedback timing"));
+                }
+                Ok(())
+            }
+            (Some(_), false) => Err(invalid(
+                "observation-only body_feedback has no configured observation consumer",
+            )),
+            (None, true) => Err(invalid(
+                "body_feedback observation requires control.body_feedback",
+            )),
+            (None, false) => Ok(()),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -170,6 +202,10 @@ pub(super) struct BodyDevice<Setup> {
     stopped_velocity_rad_per_s: f64,
     #[serde(default)]
     feedback_limit_margin_rad: f64,
+    #[serde(default)]
+    max_active_velocity_rad_per_s: Option<f64>,
+    #[serde(default)]
+    max_tracking_error_rad: Option<f64>,
     stop_confirmation: BodyStopConfirmation,
     policy_setup: Option<Setup>,
 }
@@ -296,6 +332,47 @@ impl<Input, C: HostControl> Config<Input, C> {
         Ok(Some(schedule))
     }
 
+    /// Exact worst-case number of simultaneously retained `Arc<joint::Batch>` feedback
+    /// frames across all admitted observation readers plus active control-cycle headroom.
+    pub(super) fn max_retained_feedback_batches(&self) -> io::Result<usize> {
+        let mut remaining_readers = self.control.observation_readers();
+        let per_endpoint = self.max_connections_per_endpoint.get();
+        let mut capacities: Vec<usize> = self
+            .sockets
+            .observations
+            .iter()
+            .filter(|permit| permit.feedback)
+            .map(|permit| {
+                // Each connected feedback reader can hold `capacity` queued batches plus
+                // one popped batch currently being encoded/written on its socket.
+                permit
+                    .capacity
+                    .get()
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("observation feedback retention capacity overflow"))
+            })
+            .collect::<io::Result<_>>()?;
+        capacities.sort_unstable_by(|a, b| b.cmp(a));
+        let mut retained = 0usize;
+        for per_reader in capacities {
+            if remaining_readers == 0 {
+                break;
+            }
+            let slots = remaining_readers.min(per_endpoint);
+            let added = slots
+                .checked_mul(per_reader)
+                .ok_or_else(|| invalid("observation feedback retention capacity overflow"))?;
+            retained = retained
+                .checked_add(added)
+                .ok_or_else(|| invalid("observation feedback retention capacity overflow"))?;
+            remaining_readers -= slots;
+        }
+        // Headroom: active cycle (`Body::cycle`), caller local `Arc`, and incoming tick slot.
+        retained
+            .checked_add(3)
+            .ok_or_else(|| invalid("observation feedback retention capacity overflow"))
+    }
+
     pub(super) fn decode(bytes: &[u8]) -> io::Result<Self>
     where
         Input: DeserializeOwned,
@@ -356,14 +433,11 @@ impl<Input, C: HostControl> Config<Input, C> {
         }
         if self.control.observation_only()
             && sockets.observations.iter().any(|permit| {
-                permit.feedback
-                    || permit.receipts
-                    || permit.body_feedback
-                    || permit.standby_feedback.is_none()
+                permit.feedback || permit.receipts || permit.standby_feedback.is_none()
             })
         {
             return Err(invalid(
-                "observation-only Body requires passive joint permissions",
+                "observation-only Body requires passive observation permissions",
             ));
         }
         Ok(configured)
@@ -514,6 +588,14 @@ impl<Input, Policy, Setup> Config<Input, Control<BodyModeInput<Policy>, BodyDevi
         {
             return Err(invalid("invalid feedback_limit_margin_rad"));
         }
+        if !BodyBinding::valid_optional_positive_bound(
+            self.control.device.max_active_velocity_rad_per_s,
+        ) {
+            return Err(invalid("invalid max_active_velocity_rad_per_s"));
+        }
+        if !BodyBinding::valid_optional_positive_bound(self.control.device.max_tracking_error_rad) {
+            return Err(invalid("invalid max_tracking_error_rad"));
+        }
         let mut modes = self.control.modes;
         let mut matching = modes
             .iter()
@@ -535,6 +617,7 @@ impl<Input, Policy, Setup> Config<Input, Control<BodyModeInput<Policy>, BodyDevi
                 "profile must select one Body tracking mode by name",
             ));
         };
+        let all_modes: Vec<String> = modes.iter().map(|mode| mode.name.clone()).collect();
         let selected = modes.remove(mode_index);
         let tracking = selected.tracking.expect("selected tracking mode");
         let peers = modes
@@ -560,6 +643,7 @@ impl<Input, Policy, Setup> Config<Input, Control<BodyModeInput<Policy>, BodyDevi
             body: self.hardware,
             policy: tracking.policy,
             peers,
+            modes: all_modes,
             slots: tracking.slots,
             period: tracking.period,
             protection: crate::BodyProtection {
@@ -572,6 +656,8 @@ impl<Input, Policy, Setup> Config<Input, Control<BodyModeInput<Policy>, BodyDevi
                 adoption_margin: self.control.device.adoption_margin,
                 stopped_velocity_rad_per_s: self.control.device.stopped_velocity_rad_per_s,
                 feedback_limit_margin_rad: self.control.device.feedback_limit_margin_rad,
+                max_active_velocity_rad_per_s: self.control.device.max_active_velocity_rad_per_s,
+                max_tracking_error_rad: self.control.device.max_tracking_error_rad,
                 stop_confirmation: self.control.device.stop_confirmation,
                 synchronized_feedback: selected.synchronized_feedback,
                 startup_timeout: tracking.startup_timeout,
@@ -661,6 +747,10 @@ impl<Policy, Setup> Control<BodyModeInput<Policy>, BodyDevice<Setup>> {
         self.device.feedback_limit_margin_rad
     }
 
+    pub(super) fn mode_names(&self) -> Vec<String> {
+        self.modes.iter().map(|mode| mode.name.clone()).collect()
+    }
+
     pub(super) fn tracking_policies(&self) -> Vec<BodyTrackingPolicy<&Policy>> {
         self.modes
             .iter()
@@ -732,6 +822,8 @@ impl<Policy, Setup> Control<BodyModeInput<Policy>, BodyDevice<Setup>> {
                         adoption_margin: feedback.adoption_margin,
                         stopped_velocity_rad_per_s: feedback.stopped_velocity_rad_per_s,
                         feedback_limit_margin_rad: feedback.feedback_limit_margin_rad,
+                        max_active_velocity_rad_per_s: feedback.max_active_velocity_rad_per_s,
+                        max_tracking_error_rad: feedback.max_tracking_error_rad,
                         stop_confirmation: feedback.stop_confirmation,
                     }),
                     modes,
@@ -990,6 +1082,8 @@ mod tests {
                 adoption_margin: Duration::from_millis(5),
                 stopped_velocity_rad_per_s: 0.05,
                 feedback_limit_margin_rad: 0.0,
+                max_active_velocity_rad_per_s: None,
+                max_tracking_error_rad: None,
                 stop_confirmation: BodyStopConfirmation {
                     minimum_duration: Duration::from_millis(10),
                     max_sample_gap: Duration::from_millis(20),
@@ -1150,5 +1244,87 @@ mod tests {
             panic!("expected body binding");
         };
         assert_eq!(body.feedback_limit_margin_rad, 0.02);
+    }
+
+    #[test]
+    fn max_retained_feedback_batches_matches_worst_case_observer_retention() {
+        let obs = |path: &str, feedback: bool, capacity: usize| Observation {
+            path: PathBuf::from(path),
+            uid: 1000,
+            feedback,
+            receipts: false,
+            body_feedback: false,
+            standby_feedback: None,
+            capacity: NonZeroUsize::new(capacity).unwrap(),
+            check_period: Duration::from_millis(10),
+        };
+        let make_config = |readers: usize, max_conn: usize, observations: Vec<Observation>| {
+            let mut control =
+                sample_control(vec![source(1000, "skill", Role::SkillRuntime, "walk")]);
+            control.observation_readers = readers;
+            Config {
+                version: 2,
+                runtime_directory: PathBuf::from("/run/onboard"),
+                persistent_directory: PathBuf::from("/var/lib/onboard"),
+                ledger: PathBuf::from("/var/lib/onboard/ledger.sqlite3"),
+                supervisor_uid: 0,
+                startup_budget: Duration::from_secs(5),
+                local_io_budget: Duration::from_secs(1),
+                shutdown_check_period: Duration::from_millis(50),
+                max_connections_per_endpoint: NonZeroUsize::new(max_conn).unwrap(),
+                sockets: Sockets {
+                    lock: PathBuf::from("/run/onboard/body.lock"),
+                    control: PathBuf::from("/run/onboard/control.sock"),
+                    skill: PathBuf::from("/run/onboard/skill.sock"),
+                    management: PathBuf::from("/run/onboard/mgmt.sock"),
+                    observations,
+                },
+                hardware: (),
+                control,
+            }
+        };
+
+        // No readers -> headroom only (3).
+        assert_eq!(
+            make_config(0, 4, vec![])
+                .max_retained_feedback_batches()
+                .unwrap(),
+            3
+        );
+        // 1 feedback reader with capacity 8 -> (8 + 1) + 3 = 12.
+        assert_eq!(
+            make_config(1, 4, vec![obs("/run/onboard/obs0.sock", true, 8)])
+                .max_retained_feedback_batches()
+                .unwrap(),
+            12
+        );
+        // Non-feedback observer endpoints do not retain joint::Batch frames.
+        assert_eq!(
+            make_config(2, 4, vec![obs("/run/onboard/obs0.sock", false, 64)])
+                .max_retained_feedback_batches()
+                .unwrap(),
+            3
+        );
+        // 3 readers across mixed endpoints (max_conn=2): takes 2*(16+1) + 1*(8+1) + 3 = 46.
+        assert_eq!(
+            make_config(
+                3,
+                2,
+                vec![
+                    obs("/run/onboard/obs0.sock", true, 8),
+                    obs("/run/onboard/obs1.sock", true, 16),
+                    obs("/run/onboard/obs2.sock", false, 100),
+                ]
+            )
+            .max_retained_feedback_batches()
+            .unwrap(),
+            46
+        );
+        // Arithmetic overflow is rejected cleanly.
+        assert!(
+            make_config(1, 1, vec![obs("/run/onboard/obs0.sock", true, usize::MAX)])
+                .max_retained_feedback_batches()
+                .is_err()
+        );
     }
 }

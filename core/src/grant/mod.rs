@@ -9,7 +9,7 @@ pub(crate) use acquire::{PreparedAcquisition, PreparedDevice};
 use crate::{
     Core, DeviceBinding, SessionSource,
     binding::{JointScope, ReferenceInput, invalid},
-    device::{Device, Fence},
+    device::{Device, Fence, StopMode},
     operation_wait::{Event, Readback, poll_until},
     record::{GrantSettlement, OccupiedGrant},
     session::Connection,
@@ -37,6 +37,7 @@ mod realtime_tests;
 pub struct Owner {
     pub(crate) grant: u64,
     pub(crate) source: String,
+    pub(crate) principal: Option<crate::binding::PrincipalKey>,
     pub(crate) device: Option<u64>,
     pub(crate) powered_from: Option<api::LocomotionPredecessor>,
     pub(super) fence: Option<Fence>,
@@ -50,6 +51,7 @@ pub struct Owner {
     pub(crate) expiration: Option<Arc<Expiration>>,
     pub(super) teaching_window: Option<(Instant, Instant)>,
     pub(crate) stop_check: Arc<AtomicBool>,
+    pub(crate) recovery_stop: Option<StopMode>,
 }
 
 impl Owner {
@@ -96,6 +98,7 @@ impl Owner {
 /// a discrete command to return its device owner, without waiting on SQLite.
 pub(crate) struct Expiration {
     cancelled: AtomicBool,
+    handoff_quiescing: AtomicBool,
     manual_cutoff: Option<AtomicU64>,
     wake: Event,
     device_idle: Option<Event>,
@@ -106,6 +109,7 @@ impl Expiration {
     fn new(watch_peer: bool, manual_open_until: Option<u64>) -> io::Result<Self> {
         Ok(Self {
             cancelled: false.into(),
+            handoff_quiescing: false.into(),
             manual_cutoff: manual_open_until.map(AtomicU64::new),
             wake: Event::new()?,
             device_idle: watch_peer.then(|| Event::with_counter(1)).transpose()?,
@@ -188,7 +192,7 @@ impl Expiration {
         }
     }
 
-    fn cancel(&self) {
+    pub(crate) fn cancel(&self) {
         if !self.cancelled.swap(true, Ordering::AcqRel) {
             self.wake.notify();
         }
@@ -198,7 +202,18 @@ impl Expiration {
         self.cancelled.load(Ordering::Acquire)
     }
 
+    pub(crate) fn pause_device_io(&self) {
+        self.handoff_quiescing.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn resume_device_io(&self) {
+        self.handoff_quiescing.store(false, Ordering::Release);
+    }
+
     pub(super) fn device_io(&self) -> io::Result<DeviceIo<'_>> {
+        if self.handoff_quiescing.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
         let idle = self.device_idle.as_ref().unwrap();
         if !idle.try_take()? {
             return Err(io::ErrorKind::WouldBlock.into());
@@ -209,6 +224,9 @@ impl Expiration {
                 io::ErrorKind::ConnectionAborted,
                 "grant is closing",
             ));
+        }
+        if self.handoff_quiescing.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::WouldBlock.into());
         }
         Ok(device)
     }
@@ -332,16 +350,35 @@ impl Drop for StopCheck {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PoweredHandoffReservation {
+    pub(crate) predecessor: u64,
+    pub(crate) successor: u64,
+    pub(crate) withdrawn: bool,
+}
+
+impl PoweredHandoffReservation {
+    pub(crate) const fn new(predecessor: u64, successor: u64) -> Self {
+        Self {
+            predecessor,
+            successor,
+            withdrawn: false,
+        }
+    }
+}
+
 pub(crate) struct GateState {
     pub(crate) phase: Gate,
     pub(crate) admitting: bool,
+    pub(crate) shutting_down: bool,
+    pub(crate) storage_fault: bool,
     pub(super) operations: usize,
     standby_revision: u64,
     pub(crate) last_handback: Option<Handback>,
     pub(crate) reset_reserved: bool,
     pub(crate) reset_required: bool,
     pub(crate) resetting: crate::simulation::ResettingSlot,
-    pub(crate) powered_handoff: Option<(u64, u64)>,
+    pub(crate) powered_handoff: Option<PoweredHandoffReservation>,
 }
 
 #[derive(Clone, Copy)]
@@ -364,6 +401,8 @@ impl GateState {
                 Gate::Free
             },
             admitting: true,
+            shutting_down: false,
+            storage_fault: false,
             operations: 0,
             standby_revision: 0,
             last_handback: None,
@@ -374,13 +413,25 @@ impl GateState {
         }
     }
 
+    pub(crate) fn powered_handoff_active(&self, predecessor: u64, successor: u64) -> bool {
+        self.powered_handoff.is_some_and(|reservation| {
+            reservation.predecessor == predecessor
+                && reservation.successor == successor
+                && !reservation.withdrawn
+        })
+    }
+
     fn withdraw_unclaimed(&mut self, grant: u64) -> bool {
         if self.owner().is_some_and(|owner| owner.grant == grant) {
             // The grant acquired the gate since Release read its Pending row.
             return false;
         }
-        if self.powered_handoff.is_some_and(|(_, next)| next == grant) {
-            self.powered_handoff = None;
+        if let Some(reservation) = &mut self.powered_handoff
+            && reservation.successor == grant
+        {
+            // Keep the reservation slot occupied until the in-flight handoff
+            // thread abandons it and resumes the paused predecessor cleanly.
+            reservation.withdrawn = true;
         }
         true
     }
@@ -479,6 +530,7 @@ impl<B: Device> Core<B> {
             let Some((binding, mode, resources, until)) = acquisition(&old.request) else {
                 return Err(invalid("occupied record is not an acquisition"));
             };
+            let mut transferred_handoff = false;
             let device = match old.outcome {
                 Outcome::Granted {
                     device_generation, ..
@@ -489,6 +541,19 @@ impl<B: Device> Core<B> {
                 Outcome::Closed {
                     device_generation, ..
                 } => device_generation,
+                Outcome::Pending => {
+                    if let Request::AcquireManualLocomotionHandoff { predecessor, .. } =
+                        &old.request
+                    {
+                        let generation = self
+                            .record
+                            .transferred_generation(predecessor.grant, old.id)?;
+                        transferred_handoff = generation.is_some();
+                        generation
+                    } else {
+                        None
+                    }
+                }
                 _ => None,
             };
             let config = &self.binding.config;
@@ -533,9 +598,25 @@ impl<B: Device> Core<B> {
                 && (device.is_some() || B::RECOVER_WITHOUT_GENERATION)
                 && let Some((mode, scope)) = same_binding
             {
+                let interrupted_handoff = self.record.has_interrupted_handoff(old.id)?;
+                let (fenced, stop_mode, recovery_stop) = if interrupted_handoff {
+                    let mode = StopMode::InterruptedHandoff {
+                        candidate_successor: device
+                            .and_then(|generation| generation.checked_add(1)),
+                    };
+                    (false, mode, Some(mode))
+                } else if transferred_handoff {
+                    let mode = StopMode::InterruptedHandoff {
+                        candidate_successor: None,
+                    };
+                    (false, mode, Some(mode))
+                } else {
+                    (old.generation_fenced, StopMode::Normal, None)
+                };
                 let owner = Owner {
                     grant: old.id,
                     powered_from: None,
+                    principal: None,
                     source: old.source,
                     device,
                     fence: None,
@@ -549,8 +630,9 @@ impl<B: Device> Core<B> {
                     expiration: None,
                     teaching_window: None,
                     stop_check: Arc::default(),
+                    recovery_stop,
                 };
-                let protection = self.protect(&owner, old.generation_fenced, Instant::now(), false);
+                let protection = self.protect(&owner, fenced, Instant::now(), stop_mode);
                 self.settle_protection(&owner, protection, None)?;
                 continue;
             }
@@ -624,6 +706,9 @@ impl<B: Device> Core<B> {
                 Gate::Isolated | Gate::AwaitingHandoff { .. } => {
                     return ManagedState::NeedsSettlement;
                 }
+                _ if gate.storage_fault && !gate.shutting_down => {
+                    return ManagedState::NeedsSettlement;
+                }
                 Gate::Free if gate.admitting => return ManagedState::Standby,
                 Gate::ResetRequired if gate.admitting => return ManagedState::NeedsSettlement,
                 _ if gate.admitting => return ManagedState::Controlling,
@@ -655,9 +740,19 @@ impl<B: Device> Core<B> {
 
     /// Close ordinary admission and attempt to settle the original grant.
     pub fn drain(&self) -> io::Result<ManagedState> {
+        self.drain_with_deadline(None)
+    }
+
+    /// Close ordinary admission and attempt to settle the original grant before `deadline`.
+    pub fn drain_before(&self, deadline: Instant) -> io::Result<ManagedState> {
+        self.drain_with_deadline(Some(deadline))
+    }
+
+    fn drain_with_deadline(&self, deadline: Option<Instant>) -> io::Result<ManagedState> {
         let owner = {
             let mut gate = self.gate.lock().unwrap();
             gate.close_admission();
+            gate.shutting_down = true;
             if gate.can_discard_fenced_simulation() {
                 None
             } else {
@@ -665,8 +760,27 @@ impl<B: Device> Core<B> {
             }
         };
         self.record.waiters.stop();
+        if let Some(end) = deadline
+            && Instant::now() >= end
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "control shutdown deadline elapsed before drain could settle",
+            ));
+        }
         if let Some(owner) = owner {
-            self.close(&owner, None)?;
+            match deadline {
+                Some(end) => self.close_before(&owner, None, end)?,
+                None => self.close(&owner, None)?,
+            };
+        }
+        if let Some(end) = deadline
+            && Instant::now() > end
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "control drain exceeded shutdown deadline",
+            ));
         }
         Ok(self.managed_state())
     }
@@ -681,6 +795,7 @@ impl<B: Device> Core<B> {
         match &gate.phase {
             Gate::Open(o)
                 if gate.admitting
+                    && gate.powered_handoff.is_none()
                     && o.grant == grant
                     && o.source == source.identity
                     && o.connection == Some(connection)
@@ -758,7 +873,15 @@ pub(super) fn dispatch_gate(
         }
         match state.try_lock() {
             Ok(gate) => break gate,
-            Err(TryLockError::WouldBlock) => std::thread::yield_now(),
+            Err(TryLockError::WouldBlock) => {
+                // Sleep briefly rather than calling sched_yield(): under Linux SCHED_FIFO,
+                // sched_yield() never yields to a lower-priority SCHED_OTHER lock holder.
+                let remaining = end.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(dispatch_timeout());
+                }
+                std::thread::sleep(Duration::from_micros(50).min(remaining));
+            }
             Err(TryLockError::Poisoned(_)) => {
                 return Err(io::Error::other("control gate poisoned"));
             }

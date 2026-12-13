@@ -12,8 +12,7 @@ pub use simulation_disabled::SimulationHooks;
 mod simulation_enabled;
 #[cfg(feature = "simulation")]
 pub use simulation_enabled::{
-    BodyCancelReset, BodyDynamics, CommitPoweredHandoff, PoweredHandoffPreparation, ResetProgress,
-    SimulationHooks, SimulationObservations,
+    BodyCancelReset, BodyDynamics, ResetProgress, SimulationHooks, SimulationObservations,
 };
 
 pub use body_policy::{
@@ -21,20 +20,23 @@ pub use body_policy::{
     MissingCandidate, PlaybackJoint, PolicyEvaluation, PrefixEvidence, WalkAcceleration,
 };
 use config::{
-    BodyDevice, BodyHostControl, BodyModeInput, Config, Control, HostControl, SkillDispatch,
-    StandbySampling,
+    BodyDevice, BodyHostControl, BodyModeInput, Config, Control, HostControl, ObserverBodyFeedback,
+    SkillDispatch, StandbySampling,
 };
 use endpoint::{Endpoint, Listeners};
 use onboard_hardware_sdk::{gimbal, joint::Control as JointControl};
 pub use onboard_robot_control_core::{
-    BodyHandbackNotice, BodyStopConfirmation, BodyStopRead, BodyStopTime, GimbalBody, JointRange,
-    ReferenceKind, read_host_stop,
+    BodyActuation, BodyHandbackNotice, BodyStopConfirmation, BodyStopRead, BodyStopTime,
+    CommitPoweredHandoff, GimbalBody, HANDOFF_MAX_STEP_RAD, HandoffObservation,
+    HandoffWindowRecord, JointRange, PoweredHandoffBackend, PoweredHandoffPreparation,
+    ReferenceKind, SmoothstepTrajectory, read_host_stop, run_powered_handoff,
 };
 use onboard_robot_control_core::{
     BodyObservationBinding, BodyOptions, Core, GimbalDevice, ManagedHardware, ObservationPermit,
+    ObservedBodyFeedback,
 };
 use onboard_robot_control_sdk::{Client, ManagedState, Management};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
@@ -71,6 +73,8 @@ pub struct BodyPolicySelection<Body, Policy, Setup> {
     pub policy: Policy,
     /// Other full-Body tracking policies from the same profile.
     pub peers: Vec<BodyTrackingPolicy<Policy>>,
+    /// All configured control mode names (both tracking and non-tracking) in this profile.
+    pub modes: Vec<String>,
     /// The selected mode's configured tracking slot limit and period.
     pub slots: NonZeroU32,
     pub period: Duration,
@@ -110,8 +114,10 @@ pub enum BodyPrepareContext<'a, Policy> {
         binding: &'a str,
         stop_confirmation: BodyStopConfirmation,
         feedback_limit_margin_rad: f64,
+        modes: Vec<String>,
         policies: Vec<BodyTrackingPolicy<&'a Policy>>,
         standby: Option<BodyStandbyTiming>,
+        feedback_retention_capacity: usize,
     },
     ObservationOnly(BodyStandbyTiming),
 }
@@ -125,6 +131,10 @@ pub struct PreparedBody<T> {
 /// Typed policy preparer returned once per process by [`BodyAssembly::prepare_policies`].
 pub type PolicyPreparer<Policy> = Box<dyn FnMut(&str, Policy) -> io::Result<BodyPolicy>>;
 
+/// Uninhabited `BodyAssembly::BodySource` for assemblies without passive body feedback.
+#[derive(Deserialize)]
+pub enum NoBodySource {}
+
 /// Hardware preparation, opening, and policy binding for a managed Body service.
 pub trait BodyAssembly {
     type Input: DeserializeOwned;
@@ -132,9 +142,31 @@ pub trait BodyAssembly {
     type Backend: JointControl + Send + 'static;
     type Policy: DeserializeOwned;
     type Setup: DeserializeOwned;
+    type BodySource: DeserializeOwned;
 
     fn validate_endpoints(_input: &Self::Input, _reserved: &BTreeSet<PathBuf>) -> io::Result<()> {
         Ok(())
+    }
+
+    fn validate_body_source(
+        _source: &Self::BodySource,
+        _reserved: &BTreeSet<PathBuf>,
+    ) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "this host does not supply observation-only body feedback",
+        ))
+    }
+
+    fn open_body_source(
+        &mut self,
+        _source: Self::BodySource,
+        _deadline: Instant,
+    ) -> io::Result<BodyFeedback> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this host does not supply observation-only body feedback",
+        ))
     }
 
     fn standby_feedback(&self) -> bool {
@@ -172,14 +204,21 @@ pub trait BodyAssembly {
         policies: &[BodyTrackingPolicy<&Self::Policy>],
     ) -> io::Result<PolicyPreparer<Self::Policy>>;
 
+    fn body_actuation(&mut self) -> Option<Box<dyn BodyActuation<Self::Backend>>> {
+        None
+    }
+
     fn simulation_hooks(&mut self) -> SimulationHooks<Self::Backend> {
         SimulationHooks::default()
     }
 }
 
-enum QualifiedBody<Policy, Setup> {
+enum QualifiedBody<Policy, Setup, BodySource> {
     Motion(Box<config::BodyConfig<Policy, Setup>>, bool),
-    Observation(BodyObservationBinding),
+    Observation(
+        BodyObservationBinding,
+        Option<ObserverBodyFeedback<BodySource>>,
+    ),
 }
 
 /// Portable timing and feedback conditions for the selected Body mode.
@@ -194,6 +233,10 @@ pub struct BodyProtection {
     adoption_margin: Duration,
     stopped_velocity_rad_per_s: f64,
     feedback_limit_margin_rad: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_active_velocity_rad_per_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tracking_error_rad: Option<f64>,
     stop_confirmation: BodyStopConfirmation,
     synchronized_feedback: bool,
     startup_timeout: Duration,
@@ -279,7 +322,6 @@ where
 pub struct RuntimeHost<'a> {
     launch: Launch<'a>,
     body_handback: Option<Arc<BodyHandbackNotice>>,
-    standby_feedback: bool,
     allow_shared_role_uid: bool,
 }
 
@@ -335,7 +377,6 @@ impl<'a> RuntimeHost<'a> {
         Self {
             launch: Launch::CommandLine,
             body_handback: None,
-            standby_feedback: false,
             allow_shared_role_uid: false,
         }
     }
@@ -354,7 +395,6 @@ impl<'a> RuntimeHost<'a> {
         Self {
             launch: Launch::Embedded { profile, shutdown },
             body_handback: None,
-            standby_feedback: false,
             allow_shared_role_uid: false,
         }
     }
@@ -364,10 +404,9 @@ impl<'a> RuntimeHost<'a> {
         let Self {
             launch,
             body_handback,
-            standby_feedback,
             allow_shared_role_uid,
         } = self;
-        let standby_feedback = standby_feedback || assembly.standby_feedback();
+        let standby_feedback = assembly.standby_feedback();
         let hooks = assembly.simulation_hooks();
         let can_settle_cancel = body_handback.is_some() || hooks.has_cancel_reset();
         run_device(
@@ -375,9 +414,11 @@ impl<'a> RuntimeHost<'a> {
             A::validate_endpoints,
             standby_feedback,
             move |input,
-                  control: BodyHostControl<A::Policy, A::Setup>,
+                  control: BodyHostControl<A::Policy, A::Setup, A::BodySource>,
                   dispatch,
+                  reserved,
                   body_observations,
+                  feedback_retention_capacity,
                   settlement_only,
                   standby| {
                 let control = match control {
@@ -398,18 +439,26 @@ impl<'a> RuntimeHost<'a> {
                             ));
                         }
                         let timing = control.timing(settings)?;
+                        control.validate_body_feedback(body_observations)?;
+                        if let Some(body) = &control.body_feedback {
+                            A::validate_body_source(&body.source, reserved)?;
+                        }
                         let prepared = assembly
                             .prepare_body(input, BodyPrepareContext::ObservationOnly(timing))?;
                         return Ok((
                             assembly,
                             prepared.hardware,
-                            QualifiedBody::Observation(BodyObservationBinding {
-                                identity: control.identity,
-                                joints: prepared.joints.into_iter().collect(),
-                                readers: control.observation_readers,
-                                max_feedback_age: control.max_feedback_age,
-                                max_sample_span: control.max_sample_span,
-                            }),
+                            QualifiedBody::Observation(
+                                BodyObservationBinding {
+                                    identity: control.identity,
+                                    joints: prepared.joints.into_iter().collect(),
+                                    readers: control.observation_readers,
+                                    max_feedback_age: control.max_feedback_age,
+                                    max_sample_span: control.max_sample_span,
+                                    body_feedback: None,
+                                },
+                                control.body_feedback,
+                            ),
                         ));
                     }
                 };
@@ -431,8 +480,10 @@ impl<'a> RuntimeHost<'a> {
                     binding: &control.identity,
                     stop_confirmation: stop,
                     feedback_limit_margin_rad: control.feedback_limit_margin_rad(),
+                    modes: control.mode_names(),
                     policies: control.tracking_policies(),
                     standby,
+                    feedback_retention_capacity,
                 };
                 let prepared = assembly.prepare_body(input, context)?;
                 let qualified = control.qualify_body(
@@ -453,7 +504,17 @@ impl<'a> RuntimeHost<'a> {
                     QualifiedBody::Motion(control, body_observations) => {
                         (control, body_observations)
                     }
-                    QualifiedBody::Observation(binding) => {
+                    QualifiedBody::Observation(mut binding, body_feedback) => {
+                        if let Some(body) = body_feedback {
+                            check_startup(startup)?;
+                            let source =
+                                assembly.open_body_source(body.source, startup)?.into_core();
+                            binding.body_feedback = Some(ObservedBodyFeedback {
+                                source,
+                                max_age: body.max_age,
+                                max_span: body.max_span,
+                            });
+                        }
                         return Core::open_observed_body(binding, ledger, || {
                             check_startup(startup)?;
                             assembly.open_body(prepared, startup).map(|(body, _)| body)
@@ -470,6 +531,9 @@ impl<'a> RuntimeHost<'a> {
                 })?;
                 let mut options = BodyOptions::default().with_body_observations(body_observations);
                 options.handback = body_handback;
+                if let Some(actuation) = assembly.body_actuation() {
+                    options = options.with_actuation_boxed(actuation);
+                }
                 hooks.apply_to(&mut options);
                 Core::open_body(
                     binding,
@@ -527,7 +591,9 @@ impl<'a> RuntimeHost<'a> {
             |input,
              control: config::Control<config::GimbalModeInput, config::GimbalResource>,
              dispatch,
+             _,
              body_observations,
+             _,
              _,
              _| {
                 if body_observations {
@@ -631,7 +697,9 @@ fn run_device<Input, C, Qualified, Backend>(
         Input,
         C,
         &[SkillDispatch],
+        &BTreeSet<PathBuf>,
         bool,
+        usize,
         bool,
         Option<StandbySampling>,
     ) -> io::Result<Qualified>,
@@ -690,6 +758,7 @@ where
         .observations
         .iter()
         .any(|row| row.body_feedback);
+    let feedback_retention_capacity = config.max_retained_feedback_batches()?;
     let profile_sha256 = || format!("{:x}", Sha256::digest(&bytes));
     let request = match (action, rest) {
         (Some("serve"), _) => {
@@ -715,7 +784,9 @@ where
                         input,
                         control,
                         &[],
+                        &paths,
                         body_observations,
+                        feedback_retention_capacity,
                         matches!(mode, ServeMode::SettlementOnly),
                         mode.standby_sampling(),
                     )
@@ -741,7 +812,9 @@ where
                 config.hardware,
                 config.control,
                 &dispatch,
+                &paths,
                 body_observations,
+                feedback_retention_capacity,
                 false,
                 standby,
             )?;
@@ -783,6 +856,12 @@ where
             "management socket must be absolute",
         ));
     }
+    if config.local_io_budget.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "local_io_budget must be positive",
+        ));
+    }
     let socket = UnixStream::connect(&config.sockets.management)?;
     socket.set_read_timeout(Some(config.local_io_budget))?;
     socket.set_write_timeout(Some(config.local_io_budget))?;
@@ -807,7 +886,7 @@ fn binary_name() -> String {
                 .map(|name| name.to_string_lossy().into_owned())
         })
         .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| String::from("onboard-robot-control"))
+        .unwrap_or_else(|| String::from("onboard-robot-control-runtime"))
 }
 
 fn usage_text() -> String {
@@ -877,9 +956,11 @@ where
     let standby_sampling = mode.standby_sampling();
     let settlement_only = matches!(mode, ServeMode::SettlementOnly);
     let observation_only = config.control.observation_only();
+    // Block SIGTERM/SIGINT before qualify() or open() can spawn ONNX Runtime or
+    // backend worker threads so every thread inherits the masked signal mask.
+    let supervision = ActiveSupervision::activate(supervision)?;
     let qualified = qualify(config.hardware, config.control)?;
     check_startup(startup)?;
-    let supervision = ActiveSupervision::activate(supervision)?;
     let _endpoint_lock = lock_paths(&config.sockets.lock)?;
     check_startup(startup)?;
     let core = open(qualified, &config.ledger, startup)?;
@@ -916,7 +997,8 @@ where
     let io_budget = config.local_io_budget;
     let supervisor_uid = config.supervisor_uid;
     let mut drained = false;
-    let stop_sampler = AtomicBool::new(false);
+    let mut shutdown_deadline = None;
+    let mut sampler = standby_sampling.map(|settings| StandbySampler::spawn(&core, settings));
     let served = thread::scope(|scope| {
         let listeners = Listeners::new()?;
         if let Some((control, skill)) = &commands {
@@ -932,20 +1014,20 @@ where
         let mut observation_permits = BTreeMap::new();
         for (endpoint, permit) in &observers {
             let observation_core = Arc::clone(&core);
-            let standby = permit.standby_feedback.is_some();
             let permit = Arc::new(ObservationPermit {
                 uid: permit.uid,
                 binding: identity.to_owned(),
                 feedback: permit.feedback,
                 receipts: permit.receipts,
                 body_feedback: permit.body_feedback,
+                standby_feedback: permit.standby_feedback.is_some(),
                 active: Mutex::new(true),
                 capacity: permit.capacity,
                 check_period: permit.check_period,
             });
             observation_permits.insert(endpoint.path.clone(), Arc::clone(&permit));
             listeners.accept(scope, endpoint, max_connections, move |peer| {
-                observation_core.serve_observations_with_standby(peer, &permit, standby)
+                observation_core.serve_observations(peer, &permit)
             })?;
         }
         let observation_permits = Arc::new(observation_permits);
@@ -963,17 +1045,6 @@ where
                 Ok(())
             })
         })?;
-
-        let sampler = standby_sampling.map(|settings| {
-            let core = &core;
-            let stop = &stop_sampler;
-            scope.spawn(move || {
-                while !stop.load(Ordering::Acquire) {
-                    core.poll_standby_feedback(settings.read_budget);
-                    thread::park_timeout(settings.period);
-                }
-            })
-        });
 
         let serving = (|| {
             let check_readiness = || match startup_deadline {
@@ -1036,37 +1107,49 @@ where
                 }
             }
         })();
+        let deadline = Instant::now() + MAX_SHUTDOWN_DRAIN;
+        shutdown_deadline = Some(deadline);
+        // Stage 1: bar all new writes and initiate device torque release.
+        core.close_admission();
+        listeners.stop();
         if let Some(sampler) = &sampler {
-            core.close_admission();
-            stop_sampler.store(true, Ordering::Release);
-            sampler.thread().unpark();
+            sampler.request_stop();
         }
-        loop {
-            match core.drain() {
-                Ok(ManagedState::Drained) => {
-                    drained = true;
-                    break;
-                }
-                Ok(_) => {}
-                Err(error) => eprintln!("control drain: {error}"),
-            }
-            thread::sleep(config.shutdown_check_period);
+        // Stage 2: poll real protection/drain settlement within the single absolute deadline.
+        let report = drain_within_budget(deadline, config.shutdown_check_period, || {
+            core.drain_before(deadline)
+        });
+        if report.drained {
+            drained = true;
+        } else {
+            eprintln!(
+                "control drain did not settle within {:?} ({} attempts; admission closed and release requested, device disarm unconfirmed)",
+                report.elapsed, report.attempts
+            );
         }
         core.revoke_simulation_observations();
         for permit in observation_permits.values() {
             core.revoke_observation(permit);
         }
-        let sampler_result = if let Some(sampler) = sampler {
-            sampler
-                .join()
-                .map_err(|_| io::Error::other("standby sampler panicked"))
+        // Stage 3: join the standby sampler sharing the same absolute shutdown deadline.
+        let sampler_result = if let Some(sampler) = sampler.take() {
+            sampler.join_before(deadline)
         } else {
             Ok(())
         };
         serving.and(sampler_result)
     });
-    let workers = if drained { core.join_workers() } else { Ok(()) };
+    let workers = match (drained, shutdown_deadline) {
+        (true, Some(deadline)) => core.join_workers_before(deadline),
+        _ => Ok(()),
+    };
     served.and(workers)?;
+    if !drained {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "control drain did not settle within shutdown budget",
+        ));
+    }
     notify(
         supervision.notify_socket(),
         "STOPPING=1\nSTATUS=Control effects settled",
@@ -1155,9 +1238,227 @@ fn lock_paths(path: &Path) -> io::Result<File> {
             "endpoint lease is not a file",
         ));
     }
-    // SAFETY: The descriptor remains held for the entire endpoint lifetime.
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == -1 {
-        return Err(io::Error::last_os_error());
+    loop {
+        // SAFETY: The descriptor remains held for the entire endpoint lifetime.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            break;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
     }
     Ok(lock)
+}
+
+const MAX_SHUTDOWN_DRAIN: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ShutdownDrainReport {
+    drained: bool,
+    attempts: u32,
+    elapsed: Duration,
+}
+
+fn drain_within_budget(
+    deadline: Instant,
+    check_period: Duration,
+    mut step: impl FnMut() -> io::Result<ManagedState>,
+) -> ShutdownDrainReport {
+    let started = Instant::now();
+    let mut attempts = 0u32;
+    loop {
+        if Instant::now() >= deadline {
+            return ShutdownDrainReport {
+                drained: false,
+                attempts,
+                elapsed: started.elapsed(),
+            };
+        }
+        attempts = attempts.saturating_add(1);
+        match step() {
+            Ok(ManagedState::Drained) if Instant::now() <= deadline => {
+                return ShutdownDrainReport {
+                    drained: true,
+                    attempts,
+                    elapsed: started.elapsed(),
+                };
+            }
+            Ok(ManagedState::Drained) => {
+                return ShutdownDrainReport {
+                    drained: false,
+                    attempts,
+                    elapsed: started.elapsed(),
+                };
+            }
+            Ok(_) => {}
+            Err(error) => eprintln!("control drain: {error}"),
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return ShutdownDrainReport {
+                drained: false,
+                attempts,
+                elapsed: started.elapsed(),
+            };
+        }
+        thread::sleep(remaining.min(check_period));
+    }
+}
+
+struct SamplerDoneGuard(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for SamplerDoneGuard {
+    fn drop(&mut self) {
+        let (done, signal) = &*self.0;
+        *done.lock().unwrap() = true;
+        signal.notify_all();
+    }
+}
+
+struct StandbySampler {
+    stop: Arc<AtomicBool>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+    handle: thread::JoinHandle<()>,
+}
+
+impl StandbySampler {
+    fn spawn<Backend: ManagedHardware>(
+        core: &Arc<Core<Backend>>,
+        settings: StandbySampling,
+    ) -> Self {
+        let core = Arc::clone(core);
+        Self::spawn_loop(settings.period, move || {
+            core.poll_standby_feedback(settings.read_budget);
+        })
+    }
+
+    fn spawn_loop(period: Duration, mut poll: impl FnMut() + Send + 'static) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let thread_stop = Arc::clone(&stop);
+        let thread_done = Arc::clone(&done);
+        let handle = thread::spawn(move || {
+            let _guard = SamplerDoneGuard(thread_done);
+            while !thread_stop.load(Ordering::Acquire) {
+                poll();
+                if thread_stop.load(Ordering::Acquire) {
+                    break;
+                }
+                thread::park_timeout(period);
+            }
+        });
+        Self { stop, done, handle }
+    }
+
+    fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.handle.thread().unpark();
+    }
+
+    fn join_before(self, deadline: Instant) -> io::Result<()> {
+        self.request_stop();
+        let (done, signal) = &*self.done;
+        let mut finished = done.lock().unwrap();
+        while !*finished {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "standby sampler did not exit within shutdown budget",
+                ));
+            }
+            let (guard, timeout) = signal.wait_timeout(finished, remaining).unwrap();
+            finished = guard;
+            if timeout.timed_out() && !*finished {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "standby sampler did not exit within shutdown budget",
+                ));
+            }
+        }
+        drop(finished);
+        self.handle
+            .join()
+            .map_err(|_| io::Error::other("standby sampler panicked"))
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    #[test]
+    fn drain_within_budget_honors_absolute_deadline_even_when_check_period_exceeds_budget() {
+        let budget = Duration::from_millis(80);
+        let deadline = Instant::now() + budget;
+        let report = drain_within_budget(deadline, Duration::from_secs(8), || {
+            Ok(ManagedState::Draining)
+        });
+        assert!(!report.drained);
+        assert!(report.attempts >= 1);
+        assert!(
+            report.elapsed < Duration::from_millis(400),
+            "drain overran absolute deadline when check_period > budget: {:?}",
+            report.elapsed
+        );
+    }
+
+    #[test]
+    fn drain_within_budget_returns_immediately_when_settled() {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut calls = 0u32;
+        let report = drain_within_budget(deadline, Duration::from_secs(8), || {
+            calls += 1;
+            Ok(ManagedState::Drained)
+        });
+        assert!(report.drained);
+        assert_eq!(report.attempts, 1);
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn drain_within_budget_rejects_late_drained_after_deadline() {
+        let deadline = Instant::now() + Duration::from_millis(25);
+        let report = drain_within_budget(deadline, Duration::from_millis(5), || {
+            thread::sleep(Duration::from_millis(45));
+            Ok(ManagedState::Drained)
+        });
+        assert!(!report.drained);
+        assert_eq!(report.attempts, 1);
+    }
+
+    #[test]
+    fn standby_sampler_join_enforces_shutdown_deadline() {
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_entered = Arc::clone(&entered);
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_release = Arc::clone(&release);
+        let sampler = StandbySampler::spawn_loop(Duration::from_millis(10), move || {
+            let (in_poll, entered_cv) = &*worker_entered;
+            *in_poll.lock().unwrap() = true;
+            entered_cv.notify_all();
+            let (flag, cv) = &*worker_release;
+            let mut guard = flag.lock().unwrap();
+            while !*guard {
+                guard = cv.wait(guard).unwrap();
+            }
+        });
+        {
+            let (in_poll, entered_cv) = &*entered;
+            let mut guard = in_poll.lock().unwrap();
+            while !*guard {
+                guard = entered_cv.wait(guard).unwrap();
+            }
+        }
+        let started = Instant::now();
+        let err = sampler
+            .join_before(started + Duration::from_millis(60))
+            .expect_err("blocked sampler must time out at shutdown deadline");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_millis(400));
+        let (flag, cv) = &*release;
+        *flag.lock().unwrap() = true;
+        cv.notify_all();
+    }
 }

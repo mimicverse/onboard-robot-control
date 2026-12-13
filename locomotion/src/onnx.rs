@@ -7,7 +7,8 @@ use prost::Message;
 use std::io;
 
 const COMMAND_PROPERTY: &str = "command_semantics";
-pub(super) fn qualify(bytes: &[u8], command_semantics: &str) -> io::Result<Metadata> {
+
+pub(super) fn qualify_inline(bytes: &[u8]) -> io::Result<Metadata> {
     let model = Model::decode(bytes).map_err(io::Error::other)?;
     let graph = model
         .graph
@@ -24,24 +25,38 @@ pub(super) fn qualify(bytes: &[u8], command_semantics: &str) -> io::Result<Metad
             function.nodes.iter().all(Node::inline) && function.attrs.iter().all(Attribute::inline)
         })
     {
-        let metadata = Metadata(model.metadata);
-        if metadata.get(COMMAND_PROPERTY).ok() != Some(command_semantics) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "Walk ONNX requires one {COMMAND_PROPERTY} property equal to {command_semantics}"
-                ),
-            ));
-        }
-        Ok(metadata)
+        Ok(Metadata(model.metadata))
     } else {
         Err(crate::invalid("ONNX external tensor data is forbidden"))
     }
 }
 
+pub(super) fn qualify(bytes: &[u8], command_semantics: &str) -> io::Result<Metadata> {
+    let metadata = qualify_inline(bytes)?;
+    if metadata.get(COMMAND_PROPERTY).ok() != Some(command_semantics) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Walk ONNX requires one {COMMAND_PROPERTY} property equal to {command_semantics}"
+            ),
+        ));
+    }
+    Ok(metadata)
+}
+
 pub(super) struct Metadata(Vec<Property>);
 
 impl Metadata {
+    #[cfg(test)]
+    pub(super) fn from_entries(entries: std::collections::BTreeMap<String, String>) -> Self {
+        Self(
+            entries
+                .into_iter()
+                .map(|(key, value)| Property { key, value })
+                .collect(),
+        )
+    }
+
     pub fn get(&self, key: &str) -> io::Result<&str> {
         let mut properties = self.0.iter().filter(|property| property.key == key);
         match (properties.next(), properties.next()) {

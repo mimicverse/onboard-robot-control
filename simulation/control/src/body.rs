@@ -9,8 +9,9 @@ use onboard_hardware_sdk::{
     },
 };
 use onboard_robot_control_runtime::{
-    BodyDynamics, BodyFeedback, BodyStopTime, CommitPoweredHandoff, JointRange,
-    PoweredHandoffPreparation, ResetProgress, SimulationObservations,
+    BodyActuation, BodyDynamics, BodyFeedback, BodyStopTime, CommitPoweredHandoff,
+    HandoffObservation, HandoffWindowRecord, JointRange, PoweredHandoffBackend,
+    PoweredHandoffPreparation, ResetProgress, SimulationObservations, run_powered_handoff,
 };
 use onboard_robot_control_sdk::{ActuationPhase, BodyObservation, BootTime, monotonic_ns};
 use parking_lot::{Condvar, Mutex, MutexGuard};
@@ -34,18 +35,6 @@ struct Writer {
     generation: u64,
     scope: Vec<usize>,
     closing: bool,
-}
-
-#[derive(serde::Serialize)]
-struct HandoffWindow {
-    phase: &'static str,
-    first_step: u64,
-    last_step: u64,
-    sampled_at_ns: u64,
-    duration_us: u128,
-    remaining_us: u128,
-    min_position_margin_rad: Option<f64>,
-    min_speed_margin_rad_s: f64,
 }
 
 struct PassiveClock {
@@ -710,10 +699,10 @@ impl Body {
         &mut self,
         preparation: &PoweredHandoffPreparation,
         authorize: &dyn Fn() -> io::Result<()>,
+        mark_mutated: &dyn Fn(),
         commit: &mut CommitPoweredHandoff<'_>,
     ) -> io::Result<u64> {
         let shared = Arc::clone(&self.revocation.0);
-        let start = Instant::now();
         let generation = preparation.predecessor_generation;
         let scope = self.active(generation)?;
         if scope.len() != preparation.axes.len()
@@ -725,7 +714,11 @@ impl Body {
                 "Powered handoff entry must cover the original locomotion scope",
             ));
         }
-        let goal: Vec<f64> = preparation.axes.iter().map(|a| a.position_rad).collect();
+        let policy = Arc::clone(
+            self.entry_policies
+                .get(&preparation.next_mode)
+                .ok_or_else(|| invalid("Powered handoff requires a bound policy"))?,
+        );
         let limits: Vec<[f64; 2]> = preparation.axes.iter().map(|a| a.limits_rad).collect();
         let check = || -> io::Result<()> {
             before(preparation.end)?;
@@ -735,175 +728,19 @@ impl Body {
             }
             Ok(())
         };
-        check()?;
-        let mut device = shared.available_device(preparation.end)?;
-        let source = device.plant.powered_handoff_targets()?;
-        if source.len() != scope.len() {
-            return Err(invalid(
-                "Powered handoff source has a different joint scope",
-            ));
-        }
-        let mut frame = device.plant.sample()?;
-        let policy = self
-            .entry_policies
-            .get(&preparation.next_mode)
-            .ok_or_else(|| invalid("Powered handoff requires a bound policy"))?;
-        let hold_targets = policy.entry_hold_targets()?;
-        if hold_targets.len() != scope.len() {
-            return Err(invalid("Powered handoff requires bound holding targets"));
-        }
-
-        let spec = HandoffSpec {
-            scope: &scope,
-            source: &source,
-            hold_targets: &hold_targets,
-            goal: &goal,
-            limits: &limits,
+        let mut backend = SimulationHandoffBackend {
+            body: self,
+            shared: Arc::clone(&shared),
+            generation,
+            scope,
+            limits,
             preparation,
-            timestep: shared.timestep,
-            integral_step: shared.timestep.as_secs_f64() / HANDOFF_RAMP.as_secs_f64(),
+            policy,
+            check: &check,
+            last_sample: None,
+            previous_sample: None,
         };
-        let mut phase = HandoffPhase::SourceSettling;
-        let mut tracker = StopWindowTracker::default();
-        let mut target = source.clone();
-        let mut last_command_frame = None;
-        let mut confirmations = Vec::with_capacity(3);
-        let mut due = start + shared.timestep;
-
-        let prepared = (|| -> io::Result<_> {
-            loop {
-                check()?;
-                if !device.plant.powered_handoff_supported()? {
-                    return Err(invalid("Powered handoff lost real ground support"));
-                }
-                self.validate_handoff_feedback(
-                    &frame,
-                    &scope,
-                    &limits,
-                    preparation.feedback_limit_margin_rad,
-                )?;
-                let (encoder_positions, _) = frame.joint_feedback();
-                let elapsed = phase.ramp_elapsed(frame.pose.step, shared.timestep)?;
-                let ready = phase.sample_ready(&frame, &spec, elapsed);
-                tracker.observe_gap(frame.observed, preparation.stop_confirmation.max_sample_gap);
-                if let Some(window) = tracker.update(ready, &phase, &frame, &spec)? {
-                    confirmations.push(window);
-                    match std::mem::replace(&mut phase, HandoffPhase::SourceSettling) {
-                        HandoffPhase::SourceSettling => {
-                            let from = scope
-                                .iter()
-                                .map(|&axis| {
-                                    (encoder_positions[axis] + frame.positions[axis]) * 0.5
-                                })
-                                .collect();
-                            phase = HandoffPhase::EntryRamp {
-                                ramp_since: frame.pose.step,
-                                from,
-                                bias: vec![0.0; scope.len()],
-                            };
-                            tracker.reset_window();
-                        }
-                        HandoffPhase::EntryRamp {
-                            ramp_since,
-                            from,
-                            bias,
-                        } => {
-                            let delay_steps = device
-                                .plant
-                                .select_powered_handoff_mode(&preparation.next_mode, check)?;
-                            phase = HandoffPhase::ReceiverConfirm {
-                                ramp_since,
-                                from,
-                                bias,
-                                delay_steps,
-                                held_since: None,
-                            };
-                            tracker.reset_window();
-                        }
-                        done @ HandoffPhase::ReceiverConfirm { .. } => {
-                            phase = done;
-                            return Ok(device);
-                        }
-                    }
-                }
-                phase.compute_targets(&mut target, &frame, &spec, elapsed);
-                drop(device);
-                if let Some(remaining) = due
-                    .min(preparation.end)
-                    .checked_duration_since(Instant::now())
-                {
-                    thread::sleep(remaining);
-                }
-                check()?;
-                device = shared.available_device(preparation.end)?;
-                let (started, sample) =
-                    device.plant.powered_handoff_step(&target, &limits, check)?;
-                // Space actual step starts. A late start shifts the grid, while
-                // physics and feedback consume time within the current step.
-                due = started + shared.timestep;
-                last_command_frame = Some(std::mem::replace(&mut frame, sample));
-            }
-        })();
-        // Publish qualification times once per handoff without blocking the
-        // physics owner on an observer or formatting inside each sample.
-        let _ = shared.event_log.try_send(serde_json::json!({
-            "event": "powered_handoff_windows", "predecessor_generation": generation,
-            "next_mode": preparation.next_mode, "windows": confirmations,
-        }));
-        let mut device = prepared.map_err(|error| {
-            let phase_name = phase.diagnostic_label(frame.pose.step, shared.timestep);
-            let (encoder_positions, encoder_velocities) = frame.joint_feedback();
-            let physical = handoff_feedback(preparation, &frame.positions, &frame.velocities);
-            let encoder = handoff_feedback(preparation, encoder_positions, encoder_velocities);
-            io::Error::new(
-                error.kind(),
-                format!(
-                    "{error} during {phase_name} at sample {} ns, step {}, ramp start {:?}, \
-                 stop window start {:?}; physical [{physical}], encoder [{encoder}]",
-                    frame.ns,
-                    frame.pose.step,
-                    phase.ramp_since(),
-                    tracker.since,
-                ),
-            )
-        })?;
-        let sent =
-            last_command_frame.ok_or_else(|| invalid("Missing powered preparation command"))?;
-        let (_, velocities) = sent.joint_feedback();
-        let state = policy.powered_state(
-            &device.plant.powered_handoff_targets()?,
-            &velocities[..scope.len()],
-        )?;
-        let sample = Arc::new(frame);
-        device.sample = Some(Arc::clone(&sample));
-        device.powered_until = Some(preparation.end);
-        device.passive = Some(PassiveClock {
-            stopped_generation: None,
-            next: Instant::now() + shared.timestep,
-        });
-        shared.changed.notify();
-        // Keep the final receiver frame current through policy qualification and
-        // retag. The passive clock resumes this same support after the transfer.
-        self.publish_body(&sample)?;
-        let batch = self.feedback_batch(&sample, |_| true, JointFeedbackSource::Encoder);
-        commit(batch, state, &mut |valid_through| {
-            let mut writer = shared.writer.lock();
-            let active = writer
-                .as_mut()
-                .filter(|writer| writer.generation == generation && !writer.closing)
-                .ok_or(io::ErrorKind::PermissionDenied)?;
-            before(preparation.end.min(valid_through))?;
-            let generation = self
-                .generation
-                .checked_add(1)
-                .ok_or_else(|| io::Error::other("Writer generation exhausted"))?;
-            self.generation = generation;
-            active.generation = generation;
-            device.fenced = None;
-            self.cycle = None;
-            self.retired_through = None;
-            Ok(generation)
-        })
+        run_powered_handoff(&mut backend, preparation, &check, mark_mutated, commit)
     }
 
     fn validate_handoff_feedback(
@@ -1023,6 +860,7 @@ impl Body {
                 last_observed: snapshot.observed,
                 angular_velocity_rad_per_s: snapshot.angular_velocity,
                 projected_gravity: snapshot.gravity,
+                orientation_wxyz: Some(snapshot.root_orientation_wxyz),
             }))?;
             self.last_body_sample = Some(snapshot.observed);
         }
@@ -1170,11 +1008,16 @@ impl Body {
                 let feedback = if scope(index) {
                     Ok(Feedback {
                         torque_enabled: snapshot.enabled[index],
+                        torque_verified_at: Some(snapshot.observed),
                         alarm: false,
                         first_observed_at: snapshot.observed,
                         last_observed_at: snapshot.observed,
                         position_rad: Some(positions[index]),
                         velocity_rad_per_s: Some(velocities[index]),
+                        current_a: None,
+                        voltage_v: None,
+                        temperature_c: None,
+                        status_flags: None,
                     })
                 } else {
                     Err(Fault {
@@ -1406,7 +1249,7 @@ impl Body {
         tx.generation.get() == self.generation
             && self
                 .retired_through
-                .is_some_and(|request| tx.request.get() <= request)
+                .is_some_and(|through| tx.request.get() <= through)
     }
 
     fn check_capacity(&self, count: usize) -> io::Result<()> {
@@ -1581,17 +1424,6 @@ impl JointControl for Body {
                 Err(io::ErrorKind::NotFound.into())
             };
         };
-        let current = tx.generation.get() == self.generation;
-        if current
-            && self.revocation.0.active(tx.generation.get())
-            && self.cycle.as_ref().is_some_and(|cycle| {
-                cycle.transaction.generation == tx.generation
-                    && cycle.transaction.request <= tx.request
-                    && Instant::now() < cycle.deadline
-            })
-        {
-            return Err(io::ErrorKind::WouldBlock.into());
-        }
         if !matches!(original.command, JointCommand::Positions(_))
             || original.receipt.axes.is_empty()
             || !original.receipt.axes.iter().all(|axis| {
@@ -1603,10 +1435,29 @@ impl JointControl for Body {
         {
             return Err(invalid("Only confirmed position cycle receipts can retire"));
         }
-        // Control retires its ordered position cycles after durable readback.
-        // Reserve those numbers for this writer even after dropping the receipts.
-        if current && !self.cycle_retired(tx) {
-            self.retired_through = Some(tx.request.get());
+        let current = tx.generation.get() == self.generation;
+        let crossed_cycle = current
+            && self.revocation.0.active(tx.generation.get())
+            && self.cycle.as_ref().is_some_and(|cycle| {
+                cycle.transaction.generation == tx.generation
+                    && cycle.transaction.request <= tx.request
+            });
+        if crossed_cycle
+            && self
+                .cycle
+                .as_ref()
+                .is_some_and(|cycle| Instant::now() < cycle.deadline)
+        {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        if current {
+            self.retired_through = Some(
+                self.retired_through
+                    .map_or(tx.request.get(), |through| through.max(tx.request.get())),
+            );
+            if crossed_cycle {
+                self.cycle = None;
+            }
         }
         self.originals.remove(&tx);
         Ok(())
@@ -1687,12 +1538,10 @@ impl JointControl for Body {
     }
 }
 
-/// Simulation dynamics implementation wired into `onboard-robot-control-core`.
-pub struct SimulationDynamics {
-    pub capture_confirmation: bool,
-}
+/// Hardware-neutral mode actuation and powered handoff wired into `onboard-robot-control-core`.
+pub struct SimulationActuation;
 
-impl BodyDynamics<Body> for SimulationDynamics {
+impl BodyActuation<Body> for SimulationActuation {
     fn select_mode(&self, body: &mut Body, mode: Option<&str>, end: Instant) -> io::Result<()> {
         body.select_mode(mode, end)
     }
@@ -1707,6 +1556,34 @@ impl BodyDynamics<Body> for SimulationDynamics {
         body.prepare_actuation(transaction, end, phase)
     }
 
+    fn powered_source_ready(
+        &self,
+        revocation: &Revocation,
+        generation: u64,
+        stopped_velocity_rad_per_s: f64,
+        max_feedback_age: Duration,
+    ) -> io::Result<bool> {
+        revocation.powered_source_ready(generation, stopped_velocity_rad_per_s, max_feedback_age)
+    }
+
+    fn prepare_powered_handoff(
+        &self,
+        body: &mut Body,
+        preparation: &PoweredHandoffPreparation,
+        authorize: &dyn Fn() -> io::Result<()>,
+        mark_mutated: &dyn Fn(),
+        commit: &mut CommitPoweredHandoff<'_>,
+    ) -> io::Result<u64> {
+        body.prepare_powered_handoff(preparation, authorize, mark_mutated, commit)
+    }
+}
+
+/// Simulation dynamics implementation wired into `onboard-robot-control-core`.
+pub struct SimulationDynamics {
+    pub capture_confirmation: bool,
+}
+
+impl BodyDynamics<Body> for SimulationDynamics {
     fn verify_fresh_world(&self, body: &Body, binding: &str) -> io::Result<Instant> {
         body.verify_fresh_world(binding)
     }
@@ -1717,26 +1594,6 @@ impl BodyDynamics<Body> for SimulationDynamics {
 
     fn refresh_standby_body(&self, body: &mut Body) -> bool {
         body.refresh_standby_body()
-    }
-
-    fn powered_source_ready(
-        &self,
-        revocation: &Revocation,
-        generation: u64,
-        stopped_velocity_rad_per_s: f64,
-        minimum_duration: Duration,
-    ) -> io::Result<bool> {
-        revocation.powered_source_ready(generation, stopped_velocity_rad_per_s, minimum_duration)
-    }
-
-    fn prepare_powered_handoff(
-        &self,
-        body: &mut Body,
-        preparation: &PoweredHandoffPreparation,
-        authorize: &dyn Fn() -> io::Result<()>,
-        commit: &mut CommitPoweredHandoff<'_>,
-    ) -> io::Result<u64> {
-        body.prepare_powered_handoff(preparation, authorize, commit)
     }
 
     fn reset_idle(
@@ -1757,263 +1614,190 @@ impl BodyDynamics<Body> for SimulationDynamics {
     }
 }
 
-const HANDOFF_RAMP: Duration = Duration::from_millis(800);
-
-struct HandoffSpec<'a> {
-    scope: &'a [usize],
-    source: &'a [f64],
-    hold_targets: &'a [f64],
-    goal: &'a [f64],
-    limits: &'a [[f64; 2]],
+struct SimulationHandoffBackend<'a> {
+    body: &'a mut Body,
+    shared: Arc<Shared>,
+    generation: u64,
+    scope: Vec<usize>,
+    limits: Vec<[f64; 2]>,
     preparation: &'a PoweredHandoffPreparation,
-    timestep: Duration,
-    integral_step: f64,
+    policy: Arc<crate::locomotion::LocomotionPolicy>,
+    check: &'a dyn Fn() -> io::Result<()>,
+    last_sample: Option<Sample>,
+    previous_sample: Option<Sample>,
 }
 
-enum HandoffPhase {
-    SourceSettling,
-    EntryRamp {
-        ramp_since: u64,
-        from: Vec<f64>,
-        bias: Vec<f64>,
-    },
-    ReceiverConfirm {
-        ramp_since: u64,
-        from: Vec<f64>,
-        bias: Vec<f64>,
-        delay_steps: u64,
-        held_since: Option<u64>,
-    },
-}
-
-impl HandoffPhase {
-    fn label(&self) -> &'static str {
-        match self {
-            Self::SourceSettling => "source",
-            Self::EntryRamp { .. } => "entry",
-            Self::ReceiverConfirm { .. } => "receiver",
-        }
-    }
-
-    fn ramp_since(&self) -> Option<u64> {
-        match self {
-            Self::SourceSettling => None,
-            Self::EntryRamp { ramp_since, .. } | Self::ReceiverConfirm { ramp_since, .. } => {
-                Some(*ramp_since)
-            }
-        }
-    }
-
-    fn diagnostic_label(&self, step: u64, timestep: Duration) -> &'static str {
-        match self {
-            Self::SourceSettling => "predecessor stop confirmation",
-            Self::ReceiverConfirm { .. } => "receiving mode confirmation",
-            Self::EntryRamp { ramp_since, .. }
-                if u128::from(step.saturating_sub(*ramp_since)) * timestep.as_nanos()
-                    < HANDOFF_RAMP.as_nanos() =>
-            {
-                "entry ramp"
-            }
-            Self::EntryRamp { .. } => "entry settling",
-        }
-    }
-
-    fn ramp_elapsed(&self, step: u64, timestep: Duration) -> io::Result<Duration> {
-        step.checked_sub(self.ramp_since().unwrap_or(step))
-            .and_then(|steps| u32::try_from(steps).ok())
-            .and_then(|steps| timestep.checked_mul(steps))
-            .ok_or_else(|| invalid("Powered handoff source time overflow"))
-    }
-
-    fn sample_ready(&mut self, frame: &Sample, spec: &HandoffSpec<'_>, elapsed: Duration) -> bool {
+impl SimulationHandoffBackend<'_> {
+    fn to_observation(&self, frame: &Sample) -> io::Result<HandoffObservation> {
+        self.body.validate_handoff_feedback(
+            frame,
+            &self.scope,
+            &self.limits,
+            self.preparation.feedback_limit_margin_rad,
+        )?;
         let (encoder_positions, encoder_velocities) = frame.joint_feedback();
-        let speed_limit = spec.preparation.stopped_velocity_rad_per_s;
-        let physical_stopped = spec
-            .scope
-            .iter()
-            .all(|&axis| frame.velocities[axis].abs() <= speed_limit);
-        let position_ok = spec.scope.iter().all(|&index| {
-            let limit = spec.preparation.axes[index].tolerance_rad;
-            let error = (frame.positions[index] - spec.goal[index]).abs();
-            let encoder_error = (encoder_positions[index] - spec.goal[index]).abs();
-            error.is_finite()
-                && error <= limit
-                && encoder_error.is_finite()
-                && encoder_error <= limit
-        });
-        let settled_at_goal = elapsed >= HANDOFF_RAMP
-            && physical_stopped
-            && position_ok
-            && spec
+        Ok(HandoffObservation {
+            positions_rad: self
                 .scope
                 .iter()
-                .all(|&axis| encoder_velocities[axis].abs() <= speed_limit);
-        match self {
-            Self::SourceSettling => physical_stopped,
-            Self::EntryRamp { .. } => settled_at_goal,
-            Self::ReceiverConfirm {
-                delay_steps,
-                held_since,
-                ..
-            } => {
-                // The passive support clock continues this exact loaded target until adoption.
-                // Confirm after it reaches the drive. Resume feedback if the measurements drift.
-                if settled_at_goal {
-                    let first = *held_since.get_or_insert(frame.pose.step);
-                    frame.pose.step - first > *delay_steps
-                } else {
-                    *held_since = None;
-                    false
-                }
-            }
-        }
+                .map(|&axis| frame.positions[axis])
+                .collect(),
+            velocities_rad_per_s: self
+                .scope
+                .iter()
+                .map(|&axis| frame.velocities[axis])
+                .collect(),
+            secondary_positions_rad: Some(
+                self.scope
+                    .iter()
+                    .map(|&axis| encoder_positions[axis])
+                    .collect(),
+            ),
+            secondary_velocities_rad_per_s: Some(
+                self.scope
+                    .iter()
+                    .map(|&axis| encoder_velocities[axis])
+                    .collect(),
+            ),
+            earliest_ns: frame.ns,
+            latest_ns: frame.ns,
+            observed_at: frame.observed,
+            step: frame.pose.step,
+        })
+    }
+}
+
+impl PoweredHandoffBackend for SimulationHandoffBackend<'_> {
+    fn step_period(&self) -> Duration {
+        self.shared.timestep
     }
 
-    fn compute_targets(
+    fn initial_state(&mut self, end: Instant) -> io::Result<(Vec<f64>, HandoffObservation)> {
+        let device = self.shared.available_device(end)?;
+        if !device.plant.powered_handoff_supported()? {
+            return Err(invalid("Powered handoff lost real ground support"));
+        }
+        let source = device.plant.powered_handoff_targets()?;
+        if source.len() != self.scope.len() {
+            return Err(invalid(
+                "Powered handoff source has a different joint scope",
+            ));
+        }
+        let frame = device.plant.sample()?;
+        let obs = self.to_observation(&frame)?;
+        self.last_sample = Some(frame);
+        Ok((source, obs))
+    }
+
+    fn settle_source_step(
         &mut self,
-        target: &mut [f64],
-        frame: &Sample,
-        spec: &HandoffSpec<'_>,
-        elapsed: Duration,
-    ) {
-        let (encoder_positions, encoder_velocities) = frame.joint_feedback();
-        match self {
-            Self::SourceSettling => {
-                for &axis in spec.scope {
-                    let [low, high] = spec.limits[axis];
-                    target[axis] = spec.source[axis].clamp(low, high);
-                }
-            }
-            Self::ReceiverConfirm {
-                held_since: Some(_),
-                ..
-            } => {}
-            Self::EntryRamp { from, bias, .. }
-            | Self::ReceiverConfirm {
-                from,
-                bias,
-                held_since: None,
-                ..
-            } => {
-                let progress = (elapsed.as_secs_f64() / HANDOFF_RAMP.as_secs_f64()).min(1.0);
-                let weight = progress * progress * (3.0 - 2.0 * progress);
-                const GAIN: f64 = 2.5;
-                let speed_limit = spec.preparation.stopped_velocity_rad_per_s;
-                for &axis in spec.scope {
-                    let [low, high] = spec.limits[axis];
-                    // Interpolate separately between measured poses and between
-                    // their holding commands. A moving predecessor's latched
-                    // command is not the load at the receiving pose.
-                    let nominal =
-                        spec.source[axis] + weight * (spec.hold_targets[axis] - spec.source[axis]);
-                    let desired = from[axis] + weight * (spec.goal[axis] - from[axis]);
-                    let measured = (frame.positions[axis] + encoder_positions[axis]) * 0.5;
-                    let error = desired - measured;
-                    let base = nominal + GAIN * error;
-                    if frame.velocities[axis].abs() <= speed_limit
-                        && encoder_velocities[axis].abs() <= speed_limit
-                    {
-                        let correction = GAIN * error * spec.integral_step;
-                        let held = base + bias[axis];
-                        bias[axis] +=
-                            correction.clamp((low - held).min(0.0), (high - held).max(0.0));
-                    }
-                    target[axis] = (base + bias[axis]).clamp(low, high);
-                }
-            }
-        }
-    }
-}
-
-struct StopWindowTracker {
-    previous_observed: Option<Instant>,
-    since: Option<u64>,
-    position_margin: f64,
-    speed_margin: f64,
-}
-
-impl Default for StopWindowTracker {
-    fn default() -> Self {
-        Self {
-            previous_observed: None,
-            since: None,
-            position_margin: f64::INFINITY,
-            speed_margin: f64::INFINITY,
-        }
-    }
-}
-
-impl StopWindowTracker {
-    fn reset_window(&mut self) {
-        self.since = None;
+        source_targets_rad: &[f64],
+        limits_rad: &[[f64; 2]],
+        end: Instant,
+        mark_mutated: &dyn Fn(),
+    ) -> io::Result<(Instant, HandoffObservation)> {
+        mark_mutated();
+        self.command_step(source_targets_rad, limits_rad, end)
     }
 
-    fn observe_gap(&mut self, observed: Instant, max_sample_gap: Duration) {
-        if let Some(previous) = self.previous_observed
-            && observed.saturating_duration_since(previous) > max_sample_gap
-        {
-            self.since = None;
-        }
-        self.previous_observed = Some(observed);
-    }
-
-    fn update(
+    fn command_step(
         &mut self,
-        ready: bool,
-        phase: &HandoffPhase,
-        frame: &Sample,
-        spec: &HandoffSpec<'_>,
-    ) -> io::Result<Option<HandoffWindow>> {
-        if !ready {
-            self.since = None;
-            return Ok(None);
+        targets_rad: &[f64],
+        limits_rad: &[[f64; 2]],
+        end: Instant,
+    ) -> io::Result<(Instant, HandoffObservation)> {
+        let device = self.shared.available_device(end)?;
+        if !device.plant.powered_handoff_supported()? {
+            return Err(invalid("Powered handoff lost real ground support"));
         }
-        if self.since.is_none() {
-            self.position_margin = f64::INFINITY;
-            self.speed_margin = f64::INFINITY;
+        let (started, sample) =
+            device
+                .plant
+                .powered_handoff_step(targets_rad, limits_rad, self.check)?;
+        let obs = self.to_observation(&sample)?;
+        self.previous_sample = self.last_sample.replace(sample);
+        Ok((started, obs))
+    }
+
+    fn activate_receiving_mode(&mut self, next_mode: &str, end: Instant) -> io::Result<u64> {
+        let device = self.shared.available_device(end)?;
+        if !device.plant.powered_handoff_supported()? {
+            return Err(invalid("Powered handoff lost real ground support"));
         }
+        device
+            .plant
+            .select_powered_handoff_mode(next_mode, self.check)
+    }
+
+    fn finalize_handoff(
+        &mut self,
+        _final_obs: &HandoffObservation,
+        _final_targets_rad: &[f64],
+    ) -> io::Result<(Batch, Box<dyn onboard_robot_control_sdk::PolicyState>)> {
+        let frame = self
+            .last_sample
+            .take()
+            .ok_or_else(|| invalid("Missing powered preparation sample"))?;
+        let sent = self.previous_sample.as_ref().unwrap_or(&frame);
+        let (_, velocities) = sent.joint_feedback();
+        let mut device = self.shared.available_device(self.preparation.end)?;
+        let state = self.policy.powered_state(
+            &device.plant.powered_handoff_targets()?,
+            &velocities[..self.scope.len()],
+        )?;
+        let sample = Arc::new(frame);
+        device.sample = Some(Arc::clone(&sample));
+        self.body.publish_body(&sample)?;
+        let batch = self
+            .body
+            .feedback_batch(&sample, |_| true, JointFeedbackSource::Encoder);
+        Ok((batch, state))
+    }
+
+    fn retag_writer(&mut self, valid_through: Instant) -> io::Result<u64> {
+        let mut device = self.shared.available_device(self.preparation.end)?;
+        let mut writer = self.shared.writer.lock();
+        let active = writer
+            .as_mut()
+            .filter(|writer| writer.generation == self.generation && !writer.closing)
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        before(self.preparation.end.min(valid_through))?;
+        let generation = self
+            .body
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("Writer generation exhausted"))?;
+        self.body.generation = generation;
+        active.generation = generation;
+        device.fenced = None;
+        device.powered_until = Some(self.preparation.end);
+        device.passive = Some(PassiveClock {
+            stopped_generation: None,
+            next: Instant::now() + self.shared.timestep,
+        });
+        self.shared.changed.notify();
+        self.body.cycle = None;
+        self.body.retired_through = None;
+        Ok(generation)
+    }
+
+    fn on_windows(&mut self, windows: &[HandoffWindowRecord]) {
+        let _ = self.shared.event_log.try_send(serde_json::json!({
+            "event": "powered_handoff_windows",
+            "predecessor_generation": self.generation,
+            "next_mode": self.preparation.next_mode,
+            "windows": windows,
+        }));
+    }
+
+    fn format_diagnostic(&self, _obs: &HandoffObservation) -> String {
+        let Some(frame) = &self.last_sample else {
+            return String::new();
+        };
         let (encoder_positions, encoder_velocities) = frame.joint_feedback();
-        let track_position = phase.ramp_since().is_some();
-        for &axis in spec.scope {
-            let mut speed = frame.velocities[axis].abs();
-            if track_position {
-                let error = (frame.positions[axis] - spec.goal[axis])
-                    .abs()
-                    .max((encoder_positions[axis] - spec.goal[axis]).abs());
-                self.position_margin = self
-                    .position_margin
-                    .min(spec.preparation.axes[axis].tolerance_rad - error);
-                speed = speed.max(encoder_velocities[axis].abs());
-            }
-            self.speed_margin = self
-                .speed_margin
-                .min(spec.preparation.stopped_velocity_rad_per_s - speed);
-        }
-        let first = *self.since.get_or_insert(frame.pose.step);
-        let window = frame
-            .pose
-            .step
-            .checked_sub(first)
-            .and_then(|steps| u32::try_from(steps).ok())
-            .and_then(|steps| spec.timestep.checked_mul(steps))
-            .ok_or_else(|| invalid("Powered handoff stop window overflow"))?;
-        if window < spec.preparation.stop_confirmation.minimum_duration {
-            return Ok(None);
-        }
-        Ok(Some(HandoffWindow {
-            phase: phase.label(),
-            first_step: first,
-            last_step: frame.pose.step,
-            sampled_at_ns: frame.ns,
-            duration_us: window.as_micros(),
-            remaining_us: spec
-                .preparation
-                .end
-                .saturating_duration_since(Instant::now())
-                .as_micros(),
-            min_position_margin_rad: track_position.then_some(self.position_margin),
-            min_speed_margin_rad_s: self.speed_margin,
-        }))
+        let physical = handoff_feedback(self.preparation, &frame.positions, &frame.velocities);
+        let encoder = handoff_feedback(self.preparation, encoder_positions, encoder_velocities);
+        format!("physical [{physical}], encoder [{encoder}]")
     }
 }
 
@@ -2146,11 +1930,16 @@ mod tests {
                         joint.id,
                         Ok(Feedback {
                             torque_enabled: false,
+                            torque_verified_at: Some(now),
                             alarm: false,
                             first_observed_at: now,
                             last_observed_at: now,
                             position_rad: Some(position_rad),
                             velocity_rad_per_s: Some(0.0),
+                            current_a: None,
+                            voltage_v: None,
+                            temperature_c: None,
+                            status_flags: None,
                         }),
                     )
                 })
@@ -2215,5 +2004,268 @@ mod tests {
             validate_handoff_feedback_for_binding(&binding, &within, &[0, 1], &entry_limits, 0.0)
                 .unwrap_err();
         assert_eq!(zero_margin.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn retired_watermark_covers_skipped_numbers_revoke_and_takeover() {
+        use onboard_hardware_sdk::{Generation, RequestNumber, joint::Goal};
+
+        let binding = test_binding();
+        let plant = Plant::test_stub(
+            binding.joints.iter().map(|j| j.name.clone()).collect(),
+            binding
+                .joints
+                .iter()
+                .map(|j| j.position_limits_rad.unwrap())
+                .collect(),
+        );
+        let (event_log, _events) = mpsc::sync_channel::<serde_json::Value>(2);
+        let shared = Arc::new(Shared {
+            timestep: plant.timestep,
+            observation_period: plant.timestep,
+            observations: Default::default(),
+            device: Mutex::new(Device {
+                plant,
+                sample: None,
+                passive: None,
+                powered_until: None,
+                fenced: None,
+                fault: None,
+                stopping: false,
+            }),
+            changed: SampleChange::default(),
+            writer: Mutex::new(Some(Writer {
+                generation: 42,
+                scope: vec![0, 1],
+                closing: false,
+            })),
+            event_log,
+            capture: None,
+        });
+        let mut body = Body {
+            run_binding: "sim-test".into(),
+            startup_deadline: Instant::now() + Duration::from_secs(5),
+            trace: None,
+            trace_pending: None,
+            entry_policies: BTreeMap::new(),
+            revocation: Revocation(Arc::clone(&shared)),
+            passive_worker: None,
+            binding: Arc::new(binding.clone()),
+            feedback_limit_margin_rad: 0.02,
+            body: None,
+            last_body_sample: None,
+            cycle: None,
+            originals: BTreeMap::new(),
+            retired_through: None,
+            receipt_capacity: 8,
+            generation: 42,
+        };
+
+        let gen1 = Generation(42);
+        let mk_tx = |g: Generation, r: u64| Transaction::new(g, RequestNumber(r));
+        let future = || Instant::now() + Duration::from_secs(5);
+        let goals = |a: f64, b: f64| {
+            JointCommand::Positions(vec![
+                Goal {
+                    id: 1,
+                    position_rad: a,
+                },
+                Goal {
+                    id: 2,
+                    position_rad: b,
+                },
+            ])
+        };
+        let insert_confirmed =
+            |body: &mut Body, tx: Transaction, cmd: JointCommand, dl: Instant| {
+                let observed_at = Instant::now();
+                let receipt = JointReceipt {
+                    transaction: tx,
+                    axes: vec![
+                        AxisReceipt {
+                            id: 1,
+                            transmission: Transmission::Sent,
+                            adoption: Adoption::Adopted,
+                            observed_at,
+                            evidence: String::new(),
+                        },
+                        AxisReceipt {
+                            id: 2,
+                            transmission: Transmission::Sent,
+                            adoption: Adoption::Adopted,
+                            observed_at,
+                            evidence: String::new(),
+                        },
+                    ],
+                };
+                body.originals.insert(
+                    tx,
+                    Original {
+                        command: cmd,
+                        deadline: dl,
+                        receipt,
+                    },
+                );
+            };
+        let stage_cycle = |body: &mut Body, tx: Transaction, dl: Instant| {
+            let batch = Arc::new(test_batch(&binding, [0.0, 0.0]));
+            let sample = Arc::new(Sample::test_sample(
+                vec![0.0, 0.0],
+                vec![0.0, 0.0],
+                vec![true, true],
+            ));
+            body.cycle = Some(Cycle {
+                transaction: tx,
+                deadline: dl,
+                context: Vec::new(),
+                batch,
+                sample,
+                actuation: ActuationPhase::Primary,
+            });
+        };
+
+        // Req 1: retained HoldAndEnable; Req 10: retained Positions; Req 12: confirmed & retired.
+        let req1 = mk_tx(gen1, 1);
+        let end1 = future();
+        insert_confirmed(&mut body, req1, JointCommand::HoldAndEnable, end1);
+
+        let req10 = mk_tx(gen1, 10);
+        let end10 = future();
+        insert_confirmed(&mut body, req10, goals(0.05, -0.05), end10);
+
+        let req12 = mk_tx(gen1, 12);
+        let end12 = future();
+        insert_confirmed(&mut body, req12, goals(0.06, -0.06), end12);
+        body.retire_cycle_receipt(req12).unwrap();
+        assert_eq!(body.retired_through, Some(12));
+
+        // Skipped req 11: AlreadyExists on read_cycle & submit_guarded, no-op on retire.
+        let req11 = mk_tx(gen1, 11);
+        assert!(body.query(req11).is_none());
+        assert_eq!(
+            body.read_cycle(req11, &[], future()).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            body.submit_guarded(req11, goals(0.05, -0.05), future(), || Ok(()))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        body.retire_cycle_receipt(req11).unwrap();
+
+        // Retained req 1 (Hold) & req 10 (Positions) below watermark preserve query & replay.
+        assert_eq!(
+            body.submit_guarded(
+                req1,
+                JointCommand::HoldAndEnable,
+                end1,
+                || -> io::Result<()> { panic!("retained Hold replay must not invoke guard") }
+            )
+            .unwrap()
+            .transaction,
+            req1
+        );
+        assert_eq!(
+            body.retire_cycle_receipt(req1).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            body.submit_guarded(req10, goals(0.05, -0.05), end10, || -> io::Result<()> {
+                panic!("retained Positions replay must not invoke guard")
+            })
+            .unwrap()
+            .transaction,
+            req10
+        );
+        body.retire_cycle_receipt(req10).unwrap();
+        assert_eq!(body.retired_through, Some(12));
+
+        // Live prepared cycle crossed by retirement (15 <= 20) -> WouldBlock; higher (25 > 20) -> Ok.
+        let req20 = mk_tx(gen1, 20);
+        insert_confirmed(&mut body, req20, goals(0.07, -0.07), future());
+        let req15 = mk_tx(gen1, 15);
+        stage_cycle(&mut body, req15, future());
+        assert_eq!(
+            body.retire_cycle_receipt(req20).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(body.query(req20).is_some());
+        body.discard_cycle(req15);
+
+        let req25 = mk_tx(gen1, 25);
+        stage_cycle(&mut body, req25, future());
+        body.retire_cycle_receipt(req20).unwrap();
+        assert!(body.query(req20).is_none());
+        assert!(body.cycle.as_ref().is_some_and(|c| c.transaction == req25));
+        body.discard_cycle(req25);
+
+        // Long-running 100 gapped retirements (stride 2, 12.5x capacity=8) stay O(1) bounded.
+        for i in 0u64..100 {
+            let r = mk_tx(gen1, 100 + i * 2);
+            insert_confirmed(&mut body, r, goals(0.05, -0.05), future());
+            body.retire_cycle_receipt(r).unwrap();
+        }
+        assert_eq!(body.retired_through, Some(298));
+        assert_eq!(
+            body.read_cycle(mk_tx(gen1, 297), &[], future())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+
+        // Post-revoke BEFORE next writer takeover: retired numbers still return AlreadyExists
+        // on BOTH read_cycle & submit_guarded, repeat retire is no-op, retained req 1 replays,
+        // and unretired req 999 above watermark hits PermissionDenied.
+        shared.writer.lock().take();
+        assert_eq!(
+            body.read_cycle(req11, &[], future()).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            body.submit_guarded(req11, goals(0.05, -0.05), future(), || Ok(()))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        body.retire_cycle_receipt(req11).unwrap();
+        assert_eq!(
+            body.submit_guarded(
+                req1,
+                JointCommand::HoldAndEnable,
+                end1,
+                || -> io::Result<()> {
+                    panic!("retained Hold replay after revoke must not invoke guard")
+                }
+            )
+            .unwrap()
+            .transaction,
+            req1
+        );
+        assert_eq!(
+            body.read_cycle(mk_tx(gen1, 999), &[], future())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        // Post-takeover (new generation 43 acquired): stale gen1 fails normal generation gate.
+        let gen2 = body.acquire_joints(&[1, 2], future()).unwrap();
+        assert_eq!(gen2.get(), 43);
+        assert_eq!(body.retired_through, None);
+        assert_eq!(
+            body.read_cycle(req11, &[], future()).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            body.submit_guarded(req11, goals(0.05, -0.05), future(), || Ok(()))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            body.retire_cycle_receipt(req11).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
     }
 }

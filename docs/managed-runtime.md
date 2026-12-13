@@ -30,7 +30,7 @@ Use the original control configuration for settlement. Core closes admission bef
 
 ## Configure and validate a service
 
-The configuration version is 2. `config.settings` supplies the fields below.
+The configuration version is 2, with the fields below at the root of the JSON object.
 File and socket paths are absolute. The Onboard profile supplies this service's
 distinct durable and runtime directories. The provider checks the resolved
 paths before opening the ledger. With `NOTIFY_SOCKET` set, the service manager
@@ -115,8 +115,8 @@ consecutive sample intervals. The reads after the first sample span at least
 A Body configuration that supports deferred cancellation settlement can set
 `control.device.stop_confirmation.cancel_settlement_max_wait` for a numbered
 explicit retry after a failed cancellation on the same fenced generation.
-The retry reads fresh stop feedback under one absolute deadline. In Native
-MuJoCo this field enables the same bounded check for an ordinary Release
+The retry reads fresh stop feedback under one absolute deadline. In MuJoCo
+simulation this field enables the same bounded check for an ordinary Release
 by grant from the original manual execution after an unconfirmed stop on that grant.
 The new request persists a Pending receipt before sampling. Repeating its
 number reads the same result. Motion or incomplete coverage at the deadline
@@ -150,7 +150,7 @@ qualified execution shape. Model loading stays with the assembly.
 
 Before deploying a policy, the assembly calls `body_policy` with the
 effective profile bytes and selected mode. The function decodes the same
-versioned profile as `run` and returns the binding, control socket, zero-based
+versioned profile as `run_body` and returns the binding, control socket, zero-based
 mode index, typed body input, process-wide policy setup, and the policy input,
 slot limit, period and portable protection conditions of one named Body
 tracking mode. These conditions contain the selected timing and feedback
@@ -167,9 +167,11 @@ budgets and prepared Run Binding.
 A Body Profile with `control.observation_only: true` serves passive
 joint observations and management. It leaves the control and Skill sockets
 unbound. The control block supplies `identity`, `observation_readers`,
-`max_feedback_age` and `max_sample_span`, and the configured hardware backend
-supplies its read-only joint scope. Omit write profiles, receipt capacity,
-motion modes and command sources in this Profile.
+`max_feedback_age`, `max_sample_span`, and an optional `body_feedback` block
+(`source`, `max_age`, `max_span`) when an observation endpoint enables
+`body_feedback: true`. The configured hardware backend supplies its read-only
+joint scope. Omit write profiles, receipt capacity, motion modes and command
+sources in this Profile.
 
 Configure `standby_feedback` with a `period` and `read_budget` on the authorized
 observation endpoint. A normal Body can also opt in to these scans when
@@ -203,7 +205,7 @@ endpoint within its original activation deadline and requires `true` before
 opening task admission.
 
 An observation endpoint with `body_feedback: true` samples the bound Body
-body source at its configured `check_period`. All locomotion modes in that
+source at its configured `check_period`. All locomotion modes in that
 binding must share the source. The `BodyFeedback` frame identifies the binding
 and carries angular velocity, projected gravity and the original observation
 interval. Its `valid_until` uses the strictest configured body age. The stream
@@ -299,7 +301,7 @@ the return to the starting stand. The pose stream shows the measured result.
 #### Explicit simulation cancellation protocol
 
 The original trusted Skill execution sends a numbered `Release` for
-`CancelLocomotion(grant)`. In Native MuJoCo, an eligible request closes the
+`CancelLocomotion(grant)`. In MuJoCo simulation, an eligible request closes the
 original writer and fences its generation within the existing protection
 deadline. Control records the pending cancellation before the physical reset.
 Under the world lock, the provider verifies the fence and absence of a new
@@ -386,7 +388,7 @@ Run `ci/check.sh` from a clean checkout to produce the Robot Control SDK,
 Core and managed host source archives. The managed host
 `onboard-robot-control-runtime` uses the Hardware Interface SDK and the
 same-layer Core and SDK. Concrete assemblies bind `RuntimeHost::run_body` (by
-implementing `BodyAssembly`) or `run_gimbal` to their `BodyControl` or
+implementing `BodyAssembly`) or `run_gimbal` to their `joint::Control` or
 `gimbal::Control` implementation.
 
 ```rust,ignore
@@ -396,25 +398,17 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
-The host decodes the profile once. The assembly takes the typed `hardware` section and the stop confirmation window and prepares the body configuration and joint ranges without I/O. Policy qualification exposes the same window through `BodyProtection::stop_confirmation`. Return `(Prepared, Vec<(String, JointRange)>)` in the validated body's result order. At startup the host checks device endpoints against resolved paths before taking the instance lock.
+The host decodes the profile once. `BodyAssembly::prepare_body` receives the typed `hardware` input and `BodyPrepareContext` (including the stop confirmation window and policy inputs) and returns `PreparedBody<Self::Prepared>` with the validated joint ranges in body result order without I/O. Policy qualification exposes the same window through `BodyProtection::stop_confirmation`. At startup the host checks device endpoints against resolved paths before taking the instance lock.
 
-The Body opener also returns a reader for stop feedback. It must wait for a fresh sample from the same device, with host observations starting during the call, and return the batch with its time basis by the protection deadline. In simulation, return the physical elapsed time for that sample without advancing physics. Core checks elapsed time and sample gaps, including gaps on the host, before confirming handback.
+The Body opener (`open_body`) returns `(Self::Backend, BodyStopRead<Self::Backend>)`. The stop reader must wait for a fresh sample from the same device, with host observations starting during the call, and return the batch with its time basis by the protection deadline. In simulation, return the physical elapsed time for that sample without advancing physics. Core checks elapsed time and sample gaps, including gaps on the host, before confirming handback.
 
 The assembly’s pure `classify_policy` function returns the `ReferenceKind` and whether the policy uses shared setup. Body returns `(ReferenceKind::Walk, true)` for Walk and `(ReferenceKind::Playback, false)` for Teaching playback. Both `check-config` and `serve` require shared setup exactly when a policy uses it. A profile with only non-tracking modes skips policy preparation.
 
-For a profile with tracking modes, `serve` calls `prepare_policies` once with the typed
-process setup and the existing absolute startup deadline. Its returned
-closure prepares a `PolicyMode` for each tracking mode using the same
-process resources. The host checks
-the evaluator's layout against the prepared body order before calling the
-opener. Core checks the Run Binding before opening the body, then checks the
-actual capabilities and policy layout before ordinary admission.
-A discrete-only assembly can derive `Deserialize` for an empty `enum NoPolicy {}`
-and return `|input: NoPolicy| match input {}` from the setup callback.
+For a profile with tracking modes, `serve` calls `prepare_policies(setup, deadline, policies)` once with `Option<Self::Setup>`, the existing absolute startup deadline, and the configured `BodyTrackingPolicy` slice. Its returned `PolicyPreparer<Self::Policy>` prepares a `PolicyMode` for each tracking mode using the same process resources. The host checks the evaluator's layout against the prepared body order before calling `open_body`. Core checks the Run Binding before opening the body, then checks the actual capabilities and policy layout before ordinary admission. A discrete-only assembly can derive `Deserialize` for an empty `enum NoPolicy {}` and return `Box::new(|input: NoPolicy| match input {})` from `prepare_policies`.
 
 The separate verification consumer under `ci/consumer` verifies the packaged
 SDK, Core, managed host, Teaching, Locomotion, and Operator crates against an
-in-memory `BodyControl` backend.
+in-memory `joint::Control` backend.
 
 An assembly that owns one simulation world can run the Body and gimbal
 bindings in the same process through `RuntimeHost::embedded`. Pass a separate

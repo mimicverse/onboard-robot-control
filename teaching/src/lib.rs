@@ -3,6 +3,8 @@
 
 //! Teaching reference policy. Assembly can install it through the SDK policy port.
 
+#![forbid(unsafe_code)]
+
 use onboard_robot_control_sdk::{
     ControlPolicy, FragmentOutput, PolicyReference, PolicySnapshot, PrefixRequirement,
 };

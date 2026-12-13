@@ -16,8 +16,8 @@ use super::{
 };
 use onboard_hardware_sdk::joint::{Control as JointControl, Receipt as JointReceipt};
 use onboard_robot_control_sdk::{
-    ActuationPhase, BodyVelocity, Command, DeviceTransaction, ManualLocomotionPhase,
-    ManualMotionClosure, MotionEnd, Outcome, Request, StepControl, TransitionProgress, WalkGrid,
+    BodyVelocity, Command, DeviceTransaction, ManualLocomotionPhase, ManualMotionClosure,
+    MotionEnd, Outcome, Request, StepControl, TransitionProgress, WalkGrid,
 };
 use std::{
     io,
@@ -32,6 +32,7 @@ enum SlotResult {
         confirmed: bool,
         control: StepControl,
     },
+    PausedForHandoff,
     Skipped(&'static str),
     Failed(&'static str, io::Error),
 }
@@ -583,6 +584,9 @@ impl<B: JointControl + Send + 'static> Core<B> {
                     SlotResult::Original { receipt, .. } => writer
                         .receipt(slot.transaction, &receipt, &record_owner.scope)
                         .unwrap_or_else(|_| writer.unknown(slot.transaction, &record_owner.scope)),
+                    SlotResult::PausedForHandoff => {
+                        Outcome::Denied("paused for powered handoff".into())
+                    }
                     SlotResult::Skipped(why) => Outcome::Denied(why.into()),
                     SlotResult::Failed(_, e) => Outcome::Denied(e.to_string()),
                 };
@@ -668,6 +672,7 @@ impl<B: JointControl + Send + 'static> Core<B> {
                         candidate,
                         transaction,
                         end,
+                        None,
                     ),
                     Err(_) => {
                         missed = true;
@@ -678,7 +683,7 @@ impl<B: JointControl + Send + 'static> Core<B> {
             };
             let protect = match &outcome {
                 SlotResult::Original { confirmed, .. } => !confirmed,
-                SlotResult::Skipped(_) => false,
+                SlotResult::PausedForHandoff | SlotResult::Skipped(_) => false,
                 SlotResult::Failed(..) => true,
             };
             let final_grid_end = slot
@@ -747,18 +752,29 @@ impl<B: JointControl + Send + 'static> Core<B> {
         let mut interrupted = None;
         let mut issued = 0;
         let mut cycle_failure = None;
+        let mut pending_retire = std::collections::VecDeque::new();
         let stop = loop {
-            let (index, at, deadline, next) = match stream.next_manual(&mut issued) {
+            let (index, at, deadline, handoff_epoch, next) = match stream.next_manual(&mut issued) {
                 Wake::Manual {
                     index,
                     at,
                     deadline,
+                    handoff_epoch,
                     request,
-                } => (index, at, deadline, request),
+                } => (index, at, deadline, handoff_epoch, request),
                 Wake::Missing(at) => break Some(at),
                 Wake::Closed => break None,
                 _ => unreachable!("manual runner only dispatches manual cycles"),
             };
+            let handoff_interrupted =
+                || stream.is_handoff_paused() || stream.handoff_epoch() != handoff_epoch;
+            if handoff_interrupted() {
+                issued -= 1;
+                if let Some(request) = next {
+                    stream.restore_manual_request(request);
+                }
+                continue;
+            }
             if let Some(request) = next
                 && !adopt_manual_request(&mut active, request, &mut sender)
             {
@@ -785,11 +801,31 @@ impl<B: JointControl + Send + 'static> Core<B> {
                 stage,
                 detail,
             };
-            if let Some((tx, error)) = committed.try_iter().find_map(|tx| {
-                self.retire_manual_cycle(owner, tx)
-                    .err()
-                    .map(|error| (tx, error))
-            }) {
+            pending_retire.extend(committed.try_iter());
+            let mut retire_failure = None;
+            let mut retire_paused = false;
+            while let Some(tx) = pending_retire.front().copied() {
+                match self.retire_manual_cycle(owner, tx) {
+                    Ok(()) => {
+                        pending_retire.pop_front();
+                    }
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock && handoff_interrupted() =>
+                    {
+                        retire_paused = true;
+                        break;
+                    }
+                    Err(error) => {
+                        retire_failure = Some((tx, error));
+                        break;
+                    }
+                }
+            }
+            if retire_paused {
+                issued -= 1;
+                continue;
+            }
+            if let Some((tx, error)) = retire_failure {
                 cycle_failure = Some(failure(
                     "receipt retirement",
                     ManualFailureDetail::Retirement(
@@ -808,6 +844,10 @@ impl<B: JointControl + Send + 'static> Core<B> {
             // The admission guard checks current authorization for that window.
             let end = match self.feedback_end(deadline) {
                 Ok(end) => end,
+                Err(_) if handoff_interrupted() => {
+                    issued -= 1;
+                    continue;
+                }
                 Err(error) => {
                     cycle_failure = Some(failure(
                         "feedback budget",
@@ -826,7 +866,15 @@ impl<B: JointControl + Send + 'static> Core<B> {
                 feedback_transition,
             );
             candidate.entry = index == 0;
-            let result = self.cycle(tracker, owner, owner.mode, &candidate, transaction, end);
+            let result = self.cycle(
+                tracker,
+                owner,
+                owner.mode,
+                &candidate,
+                transaction,
+                end,
+                Some(handoff_epoch),
+            );
             let (receipt, control) = match result {
                 SlotResult::Original {
                     receipt,
@@ -842,6 +890,10 @@ impl<B: JointControl + Send + 'static> Core<B> {
                     };
                     interrupted = Some((transaction, axes));
                     break Some(Instant::now().min(deadline));
+                }
+                SlotResult::PausedForHandoff => {
+                    issued -= 1;
+                    continue;
                 }
                 SlotResult::Failed(stage, error) => {
                     let observed_at = Instant::now();
@@ -934,8 +986,18 @@ impl<B: JointControl + Send + 'static> Core<B> {
                 }
             } else {
                 motion.first = Some(adoption);
-                self.manual_adoption(adoption)
-                    .map(|adoption| Some(Outcome::ManualMotionAdopted(adoption)))
+                if terminal {
+                    self.manual_adoption(adoption).and_then(|first_adoption| {
+                        Ok(Some(Outcome::ManualTransitionFinished {
+                            first_adoption,
+                            terminal_transaction: transaction,
+                            completed_at: self.stamp(adoption.adopted_at)?,
+                        }))
+                    })
+                } else {
+                    self.manual_adoption(adoption)
+                        .map(|adoption| Some(Outcome::ManualMotionAdopted(adoption)))
+                }
             };
             match original {
                 Ok(Some(outcome)) => {
@@ -954,14 +1016,18 @@ impl<B: JointControl + Send + 'static> Core<B> {
                 }
                 Ok(None) => {
                     if let Err(error) = self.retire_manual_cycle(owner, transaction) {
-                        let observed_at = Instant::now();
-                        cycle_failure = Some(failure(
-                            "receipt retirement",
-                            ManualFailureDetail::Retirement(transaction, error.into()),
-                            end,
-                            observed_at,
-                        ));
-                        break Some(observed_at.min(deadline));
+                        if error.kind() == io::ErrorKind::WouldBlock && handoff_interrupted() {
+                            pending_retire.push_back(transaction);
+                        } else {
+                            let observed_at = Instant::now();
+                            cycle_failure = Some(failure(
+                                "receipt retirement",
+                                ManualFailureDetail::Retirement(transaction, error.into()),
+                                end,
+                                observed_at,
+                            ));
+                            break Some(observed_at.min(deadline));
+                        }
                     }
                 }
                 Err(_) => break Some(Instant::now().min(deadline)),
@@ -1056,6 +1122,12 @@ impl<B: JointControl + Send + 'static> Core<B> {
                 "projected_gravity": body.projected_gravity,
             }))
         });
+        let input_overdue_ms = failure
+            .observed_at
+            .checked_duration_since(failure.slot_deadline)
+            .map(|d| d.as_millis() as u64);
+        let clock_regressed = failure.stage_deadline < failure.observed_at
+            && failure.observed_at < failure.slot_deadline;
         serde_json::json!({
             "grant": grant,
             "slot": failure.transaction.request - SLOT_BASE,
@@ -1064,6 +1136,8 @@ impl<B: JointControl + Send + 'static> Core<B> {
             "observed_at": self.stamp(failure.observed_at).ok(),
             "slot_deadline": self.stamp(failure.slot_deadline).ok(),
             "stage_deadline": self.stamp(failure.stage_deadline).ok(),
+            "input_overdue_ms": input_overdue_ms,
+            "clock_regressed": clock_regressed,
             "error_kind": error.as_ref().map(|error| format!("{:?}", error.kind)),
             "raw_os_error": error.as_ref().and_then(|error| error.raw_os_error),
             "reason": reason,
@@ -1156,6 +1230,7 @@ impl<B: JointControl + Send + 'static> Core<B> {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn cycle(
         &self,
         tracker: &mut Tracking,
@@ -1164,7 +1239,14 @@ impl<B: JointControl + Send + 'static> Core<B> {
         candidate: &Candidate,
         tx: DeviceTransaction,
         end: Instant,
+        expected_handoff_epoch: Option<u64>,
     ) -> SlotResult {
+        let handoff_interrupted = || {
+            owner.scheduler.as_ref().is_some_and(|stream| {
+                stream.is_handoff_paused()
+                    || expected_handoff_epoch.is_some_and(|epoch| stream.handoff_epoch() != epoch)
+            })
+        };
         // Revocation can fence while a cycle is in flight. Stop readback
         // waits within its original budget until this generation returns I/O.
         let _dispatch = match owner.expiration.as_ref().unwrap().device_io() {
@@ -1172,11 +1254,17 @@ impl<B: JointControl + Send + 'static> Core<B> {
             Err(error) if error.kind() == io::ErrorKind::ConnectionAborted => {
                 return SlotResult::Skipped("activation closed before device I/O");
             }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock && handoff_interrupted() => {
+                return SlotResult::PausedForHandoff;
+            }
             Err(error) => return SlotResult::Failed("device I/O reservation", error),
         };
         let mode = &self.binding.config.modes[mode_index];
         let feedback = {
             let Ok(mut body) = self.ordinary.try_lock() else {
+                if handoff_interrupted() {
+                    return SlotResult::PausedForHandoff;
+                }
                 return SlotResult::Failed("feedback lock", io::ErrorKind::WouldBlock.into());
             };
             match self.read_cycle(&mut body, tx, mode, end, &owner.scope, CycleRead::Positions) {
@@ -1221,6 +1309,9 @@ impl<B: JointControl + Send + 'static> Core<B> {
         let mut body = match self.ordinary.try_lock() {
             Ok(body) => body,
             Err(_) => {
+                if handoff_interrupted() {
+                    return SlotResult::PausedForHandoff;
+                }
                 return SlotResult::Failed("submission lock", io::ErrorKind::WouldBlock.into());
             }
         };
@@ -1238,8 +1329,18 @@ impl<B: JointControl + Send + 'static> Core<B> {
                 invalid("Transition progress differs from the bound policy"),
             );
         }
-        if step.control.actuation == ActuationPhase::Receiver {
-            let prepared = self.body_dynamics.prepare_actuation(
+        if let onboard_hardware_sdk::joint::Command::Positions(goals) = &step.command
+            && let Err(error) = self
+                .binding
+                .config
+                .body()
+                .check_tracking_error(&feedback.batch, goals)
+        {
+            body.discard_cycle(hw_tx(tx));
+            return SlotResult::Failed("tracking error", error);
+        }
+        if step.control.actuation != tracker.applied_actuation() {
+            let prepared = self.body_actuation.prepare_actuation(
                 &mut body,
                 hw_tx(tx),
                 end,
@@ -1247,7 +1348,7 @@ impl<B: JointControl + Send + 'static> Core<B> {
             );
             if let Err(error) = prepared {
                 body.discard_cycle(hw_tx(tx));
-                return SlotResult::Failed("simulation actuation", error);
+                return SlotResult::Failed("mode actuation", error);
             }
         }
         let receipt =
@@ -1263,6 +1364,7 @@ impl<B: JointControl + Send + 'static> Core<B> {
             };
         let confirmed = self.confirmed_receipt(tx, &receipt, &owner.scope, end);
         if confirmed {
+            tracker.mark_actuation_applied(step.control.actuation);
             tracker.confirm(candidate.observation, tx, step.selection);
             self.body_dynamics
                 .capture_confirmation(&mut body, &receipt, |adopted_at| self.stamp(adopted_at));

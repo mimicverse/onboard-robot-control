@@ -37,7 +37,7 @@ jobs:
       - name: Fetch the locked Hardware Interface SDK
         env:
           GH_TOKEN: ${{ github.token }}
-          ONBOARD_SDK_RELEASE_TAG: ${{ inputs.sdk_release_tag || vars.ONBOARD_SDK_RELEASE_TAG || 'v0.4.1' }}
+          ONBOARD_SDK_RELEASE_TAG: ${{ inputs.sdk_release_tag || vars.ONBOARD_SDK_RELEASE_TAG || 'v0.5.0' }}
         run: |
           sdk_dir=$(mktemp -d "$RUNNER_TEMP/onboard-sdks.XXXXXX")
           gh release download --repo mimicverse/onboard --dir "$sdk_dir" \

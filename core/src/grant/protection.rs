@@ -228,17 +228,18 @@ impl<B: Device> Core<B> {
         // The original release stays queryable after the requesting peer closes.
         let core = Arc::clone(self);
         let owner = owner.clone();
+        self.gate.lock().unwrap().operations += 1;
         self.spawn_worker(move || {
-            let mut protection = core.stop_with_claim(&owner, true, Ok(end), true, true, check);
+            let _operation = OperationInFlight(&core.gate);
+            let mut protection =
+                core.stop_with_claim(&owner, true, Ok(end), true, StopMode::Recover, check);
             protection.finish_claim_after_publish = false;
             // Retry only the WAL commit. The stored outcome contains the
             // result from the original window, even after that window ends.
-            while core
-                .commit_protection(&owner, &mut protection, None)
-                .is_err()
-            {
-                std::thread::sleep(Duration::from_millis(20));
-            }
+            core.retry_ledger_write_here("deferred protection commit", |core| {
+                core.commit_protection(&owner, &mut protection, None)
+                    .map(drop)
+            });
         });
         Ok(true)
     }
@@ -323,6 +324,16 @@ impl<B: Device> Core<B> {
     }
 
     pub(crate) fn plan_close(&self, owner: &Owner, release: bool, started: Instant) -> ClosePlan {
+        self.plan_close_before(owner, release, started, None)
+    }
+
+    pub(crate) fn plan_close_before(
+        &self,
+        owner: &Owner,
+        release: bool,
+        started: Instant,
+        deadline: Option<Instant>,
+    ) -> ClosePlan {
         let mut gate = match self.gate.try_lock() {
             Ok(gate) => gate,
             Err(_) if owner.device.is_some() => {
@@ -331,7 +342,9 @@ impl<B: Device> Core<B> {
                 if let Some(stream) = &owner.scheduler {
                     stream.close();
                 }
-                let mut result = self.protect_device(owner, false, started, false, false);
+                let mode = owner.recovery_stop.unwrap_or(StopMode::Normal);
+                let mut result =
+                    self.protect_device_before(owner, false, started, false, mode, deadline);
                 if let Ok(mut gate) = self.gate.try_lock() {
                     self.publish_protection(&mut gate, owner, &mut result);
                 }
@@ -341,11 +354,10 @@ impl<B: Device> Core<B> {
             // physical work to protect. Order its cancellation in the gate.
             Err(_) => self.gate.lock().unwrap(),
         };
-        if release
-            && gate
-                .powered_handoff
-                .is_some_and(|(old, _)| old == owner.grant)
-        {
+        let interrupted_handoff = gate
+            .powered_handoff
+            .is_some_and(|reservation| reservation.predecessor == owner.grant);
+        if interrupted_handoff {
             gate.powered_handoff = None;
         }
         let Some(current) = gate.owner().filter(|o| o.grant == owner.grant) else {
@@ -395,7 +407,18 @@ impl<B: Device> Core<B> {
         if current.device.is_some()
             || (release && current.connection.is_none() && B::RECOVER_WITHOUT_GENERATION)
         {
-            let result = self.protect(&current, fenced, started, release);
+            let mode = current.recovery_stop.unwrap_or(if interrupted_handoff {
+                StopMode::InterruptedHandoff {
+                    candidate_successor: current
+                        .device
+                        .and_then(|generation| generation.checked_add(1)),
+                }
+            } else if release {
+                StopMode::Recover
+            } else {
+                StopMode::Normal
+            });
+            let result = self.protect_before(&current, fenced, started, mode, deadline);
             ClosePlan::Protected(current, result)
         } else {
             ClosePlan::Pending(current)
@@ -410,13 +433,24 @@ impl<B: Device> Core<B> {
         self.close_at(owner, ticket, Instant::now())
     }
 
+    pub(crate) fn close_before(
+        &self,
+        owner: &Owner,
+        ticket: Option<(&str, &Request)>,
+        deadline: Instant,
+    ) -> io::Result<Outcome> {
+        let mut plan =
+            self.plan_close_before(owner, ticket.is_some(), Instant::now(), Some(deadline));
+        self.settle_close_plan(owner, ticket, &mut plan)
+    }
+
     pub(crate) fn close_at(
         &self,
         owner: &Owner,
         ticket: Option<(&str, &Request)>,
         started: Instant,
     ) -> io::Result<Outcome> {
-        let mut plan = self.plan_close(owner, ticket.is_some(), started);
+        let mut plan = self.plan_close_before(owner, ticket.is_some(), started, None);
         self.settle_close_plan(owner, ticket, &mut plan)
     }
 
@@ -444,34 +478,43 @@ impl<B: Device> Core<B> {
         owner: &Owner,
         fenced: bool,
         started: Instant,
-        recover: bool,
+        mode: StopMode,
     ) -> Protection {
-        let mut protection = self.protect_device(owner, fenced, started, true, recover);
+        self.protect_before(owner, fenced, started, mode, None)
+    }
+
+    fn protect_before(
+        &self,
+        owner: &Owner,
+        fenced: bool,
+        started: Instant,
+        mode: StopMode,
+        deadline: Option<Instant>,
+    ) -> Protection {
+        let mut protection =
+            self.protect_device_before(owner, fenced, started, true, mode, deadline);
         if let Ok(mut gate) = self.gate.try_lock() {
             self.publish_protection(&mut gate, owner, &mut protection);
         }
         protection
     }
 
-    fn protect_device(
+    fn protect_device_before(
         &self,
         owner: &Owner,
         fenced: bool,
         started: Instant,
         claimed: bool,
-        recover: bool,
+        mode: StopMode,
+        deadline: Option<Instant>,
     ) -> Protection {
         let Some(check) = StopCheck::claim(&owner.stop_check) else {
             return Protection::pending();
         };
-        self.stop_with_claim(
-            owner,
-            fenced,
-            self.protection_end(started),
-            claimed,
-            recover,
-            check,
-        )
+        let end = self
+            .protection_end(started)
+            .map(|budget| deadline.map_or(budget, |cap| budget.min(cap)));
+        self.stop_with_claim(owner, fenced, end, claimed, mode, check)
     }
 
     fn stop_with_claim(
@@ -480,12 +523,12 @@ impl<B: Device> Core<B> {
         mut fenced: bool,
         end: io::Result<Instant>,
         claimed: bool,
-        recover: bool,
+        mode: StopMode,
         check: StopCheck,
     ) -> Protection {
         let result = (|| {
             let end = end?;
-            let evidence = B::stop(self, owner, end, &mut fenced, recover)?;
+            let evidence = B::stop(self, owner, end, &mut fenced, mode)?;
             if Instant::now() > end {
                 return Err(invalid("handoff evidence missed deadline"));
             }

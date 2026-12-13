@@ -4,7 +4,7 @@
 use crate::{
     Core, DeviceProjections, GimbalMode, ModeScope, SessionSource,
     body::BodyFrame,
-    device::{Acquired, Device, hw_tx, map_adoption, map_transmission},
+    device::{Acquired, Device, StopMode, hw_tx, map_adoption, map_transmission},
     grant::{Gate, Owner, SubmissionAuthority, dispatch_gate},
     invalid,
     policy::Tracking,
@@ -133,7 +133,7 @@ impl<G: Control + Send + 'static> Core<GimbalDevice<G>>
 where
     G::Fence: 'static,
 {
-    /// Install an already verified USB identity. The backend only negotiates on Acquire.
+    /// Install an already verified device identity. The backend only negotiates on Acquire.
     pub fn open_gimbal(
         binding: crate::RunBinding,
         record_path: &Path,
@@ -177,6 +177,7 @@ where
             DeviceProjections {
                 stop_read: (),
                 body_handback: None,
+                body_actuation: crate::actuation::ActuationSlot::none(),
                 body_cancel_reset: crate::simulation::CancelResetSlot::none(),
                 body_dynamics: crate::simulation::DynamicsSlot::none(),
                 body_observations: None,
@@ -205,7 +206,7 @@ where
     const RECOVER_WITHOUT_GENERATION: bool = true;
 
     fn verify_standby(_core: &Core<Self>, _end: Instant) -> io::Result<()> {
-        // Assembly qualified the USB identity without taking the writer.
+        // Assembly qualified the device identity without taking the writer.
         Ok(())
     }
 
@@ -488,8 +489,9 @@ where
         owner: &Owner,
         end: Instant,
         fenced: &mut bool,
-        recover: bool,
+        mode: StopMode,
     ) -> io::Result<&'static str> {
+        let recover = matches!(mode, StopMode::Recover);
         if let Some(fence) = &owner.fence
             && !*fenced
         {
@@ -498,94 +500,84 @@ where
         }
         // Only this scope's ordinary device owner can still be running. Its
         // interrupted call releases the lock without waiting for a receipt.
-        while Instant::now() < end {
-            match core.ordinary.try_lock() {
-                Ok(mut device) => {
-                    device.withdraw_body_feedback();
-                    if owner.connection.is_some()
-                        && let Some(original_generation) = owner.device
-                        && device.recovery_generation.is_none()
-                        && device.backend.capabilities().is_some()
-                    {
-                        match device
-                            .backend
-                            .revoke(hw::Generation(original_generation), end)
-                        {
-                            Ok(()) => {
-                                *fenced = true;
-                                return Ok(
-                                    "gimbal acknowledged the scoped STOP and confirmed stopped status",
-                                );
-                            }
-                            Err(error) if !recover || device.backend.capabilities().is_some() => {
-                                return Err(error);
-                            }
-                            Err(_) => {}
-                        }
-                    }
-                    if !recover {
-                        return Err(invalid(
-                            "missing gimbal session requires authorized release before negotiation",
-                        ));
-                    }
-                    {
-                        let gate = core
-                            .gate
-                            .try_lock()
-                            .map_err(|_| io::ErrorKind::WouldBlock)?;
-                        let current = match &gate.phase {
-                            Gate::Closing {
-                                owner,
-                                successor: None,
-                                ..
-                            } => Some(owner),
-                            Gate::AwaitingHandoff {
-                                owner,
-                                evidence,
-                                successor: None,
-                                ..
-                            } if !matches!(
-                                &**evidence,
-                                Outcome::Closed {
-                                    handed_back: true,
-                                    ..
-                                }
-                            ) =>
-                            {
-                                Some(owner)
-                            }
-                            _ => None,
-                        };
-                        if !current.is_some_and(|current| current.same_generation(owner)) {
-                            return Err(io::ErrorKind::PermissionDenied.into());
-                        }
-                    }
-                    let generation = match device
-                        .recovery_generation
-                        .filter(|_| device.backend.capabilities().is_some())
-                    {
-                        Some(generation) => generation,
-                        None => {
-                            let generation = device.backend.acquire(end)?;
-                            device.recovery_generation = Some(generation);
-                            generation
-                        }
-                    };
-                    device.backend.fence(generation)?.close()?;
+        let mut device = core.lock_ordinary_until(
+            end,
+            "gimbal stop deadline expired waiting for the device owner",
+            "gimbal owner failed",
+        )?;
+        device.withdraw_body_feedback();
+        if owner.connection.is_some()
+            && let Some(original_generation) = owner.device
+            && device.recovery_generation.is_none()
+            && device.backend.capabilities().is_some()
+        {
+            match device
+                .backend
+                .revoke(hw::Generation(original_generation), end)
+            {
+                Ok(()) => {
                     *fenced = true;
-                    device.backend.revoke(generation, end)?;
-                    device.recovery_generation = None;
-                    return Ok(
-                        "fresh recovery handshake and scoped STOP confirmed on the bound gimbal",
-                    );
+                    return Ok("gimbal acknowledged the scoped STOP and confirmed stopped status");
                 }
-                Err(TryLockError::WouldBlock) => thread::yield_now(),
-                Err(TryLockError::Poisoned(_)) => {
-                    return Err(io::Error::other("gimbal owner failed"));
+                Err(error) if !recover || device.backend.capabilities().is_some() => {
+                    return Err(error);
                 }
+                Err(_) => {}
             }
         }
-        Err(io::ErrorKind::TimedOut.into())
+        if !recover {
+            return Err(invalid(
+                "missing gimbal session requires authorized release before negotiation",
+            ));
+        }
+        {
+            let gate = core
+                .gate
+                .try_lock()
+                .map_err(|_| io::ErrorKind::WouldBlock)?;
+            let current = match &gate.phase {
+                Gate::Closing {
+                    owner,
+                    successor: None,
+                    ..
+                } => Some(owner),
+                Gate::AwaitingHandoff {
+                    owner,
+                    evidence,
+                    successor: None,
+                    ..
+                } if !matches!(
+                    &**evidence,
+                    Outcome::Closed {
+                        handed_back: true,
+                        ..
+                    }
+                ) =>
+                {
+                    Some(owner)
+                }
+                _ => None,
+            };
+            if !current.is_some_and(|current| current.same_generation(owner)) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
+        let generation = match device
+            .recovery_generation
+            .filter(|_| device.backend.capabilities().is_some())
+        {
+            Some(generation) => generation,
+            None => {
+                let generation = device.backend.acquire(end)?;
+                device.recovery_generation = Some(generation);
+                generation
+            }
+        };
+        device.backend.fence(generation)?.close()?;
+        *fenced = true;
+        device.backend.revoke(generation, end)?;
+        device.recovery_generation = None;
+        Ok("fresh recovery handshake and scoped STOP confirmed on the bound gimbal")
     }
 }
 
@@ -654,18 +646,20 @@ fn lock_gimbal_device<G: Control + Send + 'static>(
 where
     G::Fence: 'static,
 {
-    loop {
-        match core.ordinary.try_lock() {
-            Ok(device) => return Ok(device),
-            Err(TryLockError::WouldBlock) if stop => {
-                let remaining = end.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err("gimbal STOP deadline expired waiting for the device owner");
-                }
-                thread::sleep(remaining.min(Duration::from_millis(1)));
-            }
-            Err(_) => return Err("gimbal device owner is busy"),
-        }
+    if stop {
+        core.lock_ordinary_until(
+            end,
+            "gimbal STOP deadline expired waiting for the device owner",
+            "gimbal device owner is busy",
+        )
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::TimedOut => "gimbal STOP deadline expired waiting for the device owner",
+            _ => "gimbal device owner is busy",
+        })
+    } else {
+        core.ordinary
+            .try_lock()
+            .map_err(|_| "gimbal device owner is busy")
     }
 }
 

@@ -10,19 +10,20 @@ use onboard_hardware_sdk::{
     },
 };
 use onboard_robot_control_core::{
-    BodyBinding, BodyFeedback, BodyHandbackNotice, BodyMode, BodyScope, BodyStopConfirmation,
-    BodyStopTime, Core, DeviceBinding, JointRange, MissingCandidate, Mode, ModeScope,
-    ObservationPermit, PolicyMode, PrefixEvidence, ReferenceInput, RunBinding, RunConfig, Source,
-    SourceRole, TrackingMode, TransitionInput, WalkAcceleration, WalkInput, read_host_stop,
+    BodyActuation, BodyBinding, BodyFeedback, BodyHandbackNotice, BodyMode, BodyObservationBinding,
+    BodyScope, BodyStopConfirmation, BodyStopTime, CommitPoweredHandoff, Core, DeviceBinding,
+    JointRange, MissingCandidate, Mode, ModeScope, ObservationPermit, ObservedBodyFeedback,
+    PolicyMode, PoweredHandoffPreparation, PrefixEvidence, ReferenceInput, RunBinding, RunConfig,
+    Source, SourceRole, TrackingMode, TransitionInput, WalkAcceleration, WalkInput, read_host_stop,
 };
 #[cfg(feature = "simulation")]
 use onboard_robot_control_core::{BodyCancelReset, ResetProgress};
 use onboard_robot_control_sdk::{
-    BodyObservation, BodyVelocity, BootTime, Client, Command, ControlPolicy, ExecutionBinding,
-    FragmentOutput, JointFeedback, ManagedState, Management, MotionEnd, Observation, Operation,
-    OperationKind, Outcome, PolicyObservation, PolicyReference, PolicySnapshot, PolicyState,
-    PrefixRequirement, ReleaseTarget, Request, RequestFrame, TransitionSchedule, WaitCondition,
-    read_outcome,
+    ActuationPhase, BodyObservation, BodyVelocity, BootTime, Client, Command, ControlPolicy,
+    ExecutionBinding, FragmentOutput, JointFeedback, LocomotionPredecessor, ManagedState,
+    Management, MotionEnd, Observation, Operation, OperationKind, Outcome, PolicyObservation,
+    PolicyReference, PolicySnapshot, PolicyState, PoweredEntryAxis, PrefixRequirement,
+    ReleaseTarget, Request, RequestFrame, TransitionSchedule, WaitCondition, read_outcome,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -89,6 +90,25 @@ impl ControlPolicy for Policy {
         self.prepare_walk_slots != 0
     }
 
+    fn powered_entry(&self) -> Option<Vec<PoweredEntryAxis>> {
+        Some(vec![
+            PoweredEntryAxis {
+                joint: "joint-1".into(),
+                position_rad: 0.0,
+                hold_target_rad: 0.0,
+                limits_rad: [-1.0, 1.0],
+                tolerance_rad: 0.1,
+            },
+            PoweredEntryAxis {
+                joint: "joint-2".into(),
+                position_rad: 0.0,
+                hold_target_rad: 0.0,
+                limits_rad: [-1.0, 1.0],
+                tolerance_rad: 0.1,
+            },
+        ])
+    }
+
     fn transition_schedule(&self) -> Option<TransitionSchedule> {
         self.transition.then_some(TransitionSchedule {
             period: PERIOD,
@@ -136,6 +156,8 @@ struct State {
     torque: bool,
     enables: usize,
     revokes: usize,
+    revoke_all_attempts: Vec<u64>,
+    strict_generation_match: bool,
     #[cfg(feature = "simulation")]
     reset_generation: Option<u64>,
     #[cfg(feature = "simulation")]
@@ -305,8 +327,20 @@ impl JointRevocation for DeviceState {
         Ok(())
     }
 
-    fn revoke_all(&self, generation: Generation, end: Instant) -> io::Result<()> {
-        self.revoke(generation, end)
+    fn revoke_all(&self, generation: Generation, _: Instant) -> io::Result<()> {
+        self.pause_cycle(PauseAt::BeforeRevoke);
+        let mut state = self.operations.lock().unwrap();
+        state.revoke_all_attempts.push(generation.get());
+        if state.generation != generation.get() {
+            if state.strict_generation_match {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            assert_eq!(state.generation, generation.get());
+        }
+        state.torque = false;
+        state.revokes += 1;
+        self.revoked.notify_all();
+        Ok(())
     }
 }
 
@@ -343,6 +377,7 @@ impl HardwareBackend for Body {
         self.body.publish(Some(BodyObservation {
             angular_velocity_rad_per_s: [0.0; 3],
             projected_gravity: [0.0, 0.0, -1.0],
+            orientation_wxyz: Some([1.0, 0.0, 0.0, 0.0]),
             first_observed: observed,
             last_observed: observed,
         }))?;
@@ -371,11 +406,16 @@ impl HardwareBackend for Body {
                         joint.id,
                         Ok(joint::Feedback {
                             torque_enabled: joint.id < 3 && state.torque,
+                            torque_verified_at: Some(observed),
                             alarm: false,
                             first_observed_at: observed,
                             last_observed_at: observed,
                             position_rad: Some(position),
                             velocity_rad_per_s: Some(velocity),
+                            current_a: None,
+                            voltage_v: None,
+                            temperature_c: None,
+                            status_flags: None,
                         }),
                     )
                 })
@@ -764,6 +804,8 @@ fn open_with_options(
             adoption_margin: ADOPTION_MARGIN,
             stopped_velocity_rad_per_s: 0.05,
             feedback_limit_margin_rad: state.feedback_limit_margin_rad,
+            max_active_velocity_rad_per_s: None,
+            max_tracking_error_rad: None,
             stop_confirmation: BodyStopConfirmation {
                 minimum_duration: Duration::from_millis(3),
                 max_sample_gap: Duration::from_millis(90),
@@ -2193,6 +2235,7 @@ fn management_reads_the_bound_body_port_and_drains_after_withdrawal() {
         last_observed: stale,
         angular_velocity_rad_per_s: [0.0; 3],
         projected_gravity: [0.0, 0.0, -1.0],
+        orientation_wxyz: None,
     };
     body.publish(Some(sample)).unwrap();
     assert_eq!(available(), Some(false));
@@ -2250,6 +2293,7 @@ fn observation_reports_the_bound_body_sample_and_clears_it_on_loss() {
         feedback: false,
         body_feedback: true,
         receipts: false,
+        standby_feedback: false,
         active: Mutex::new(true),
         capacity: 8.try_into().unwrap(),
         check_period: Duration::from_millis(2),
@@ -2287,6 +2331,7 @@ fn observation_reports_the_bound_body_sample_and_clears_it_on_loss() {
                 last_observed: last,
                 angular_velocity_rad_per_s: [0.2, -0.3, 0.4],
                 projected_gravity: [0.0, 0.6, -0.8],
+                orientation_wxyz: Some([0.8, 0.6, 0.0, 0.0]),
             }))
             .unwrap();
             let sample = next_sample().expect("Fresh body feedback");
@@ -2301,6 +2346,7 @@ fn observation_reports_the_bound_body_sample_and_clears_it_on_loss() {
             assert_eq!(sample.valid_until.boot, sample.first_observed_at.boot);
             assert_eq!(sample.angular_velocity_rad_per_s, [0.2, -0.3, 0.4]);
             assert_eq!(sample.projected_gravity, [0.0, 0.6, -0.8]);
+            assert_eq!(sample.orientation_wxyz, Some([0.8, 0.6, 0.0, 0.0]));
             if withdraw {
                 body.publish(None).unwrap();
             }
@@ -4193,5 +4239,1131 @@ fn hold_observed_clamps_compliant_feedback_and_rejects_beyond_margin() {
     core.join_workers().unwrap();
     drop(core);
 
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn interrupted_powered_handoff_recovery_fences_full_body_across_retag_windows() {
+    let root = std::env::temp_dir().join(format!(
+        "rc-interrupted-powered-handoff-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+
+    let until = BootTime::after(Duration::from_secs(5)).unwrap();
+
+    // Helper: create a real ledger via `session`, record one real Acquire to capture the
+    // exact session source string, then reset the operations table to an exact crash snapshot.
+    let capture_source = |db_path: &Path| -> String {
+        let state = DeviceState::default();
+        let (core, _) = open(db_path, state, None);
+        let (mut client, worker) = session(&core);
+        let granted = call(
+            &mut client,
+            Request::Acquire {
+                number: 99,
+                binding: "fixture".into(),
+                mode: SETTLEMENT.into(),
+                resources: resources(),
+                until: BootTime::after(Duration::from_secs(2)).unwrap(),
+            },
+        );
+        let Outcome::Granted { grant, .. } = granted else {
+            panic!("expected bootstrap grant, got {granted:?}");
+        };
+        let _ = call(
+            &mut client,
+            Request::Release {
+                number: 100,
+                target: ReleaseTarget::Grant(grant),
+            },
+        );
+        drop(client);
+        worker.join().unwrap().unwrap();
+        core.drain().unwrap();
+        core.join_workers().unwrap();
+        drop(core);
+
+        let conn = rusqlite::Connection::open(db_path).unwrap();
+        let source: String = conn
+            .query_row(
+                "SELECT source FROM operations WHERE kind='acquire' LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        conn.execute("DELETE FROM operations", []).unwrap();
+        source
+    };
+
+    let seed_pending_handoff_ledger = |db_path: &Path, pred_gen: u64| -> (u64, u64) {
+        let source_id = capture_source(db_path);
+        let conn = rusqlite::Connection::open(db_path).unwrap();
+        let pred_req = Request::AcquireManualLocomotion {
+            number: 1,
+            binding: "fixture".into(),
+            modes: vec![MODES[1].into()],
+            resources: resources(),
+            until: until.clone(),
+        };
+        let pred_out = Outcome::ManualLocomotionGranted {
+            grant: 1,
+            device_generation: pred_gen,
+            binding: "fixture".into(),
+            mode: MODES[1].into(),
+            resources: resources(),
+        };
+        conn.execute(
+            "INSERT INTO operations(id, source, kind, number, request, outcome, occupies, generation_fenced)
+             VALUES (1, ?1, 'acquire', '1', ?2, ?3, 1, 0)",
+            rusqlite::params![
+                &source_id,
+                serde_json::to_vec(&pred_req).unwrap(),
+                serde_json::to_vec(&pred_out).unwrap(),
+            ],
+        )
+        .unwrap();
+        let succ_req = Request::AcquireManualLocomotionHandoff {
+            number: 2,
+            binding: "fixture".into(),
+            modes: vec![MODES[2].into()],
+            resources: resources(),
+            until: until.clone(),
+            predecessor: LocomotionPredecessor {
+                grant: 1,
+                device_generation: pred_gen,
+            },
+        };
+        conn.execute(
+            "INSERT INTO operations(id, source, kind, number, request, outcome, occupies, generation_fenced)
+             VALUES (2, ?1, 'acquire', '2', ?2, ?3, 0, 0)",
+            rusqlite::params![
+                &source_id,
+                serde_json::to_vec(&succ_req).unwrap(),
+                serde_json::to_vec(&Outcome::Pending).unwrap(),
+            ],
+        )
+        .unwrap();
+        (1, 2)
+    };
+
+    // Case 1 (Window 2): Crash between physical retag() (G -> G+1) and SQLite commit.
+    // Backend active writer is already G+1 with torque enabled.
+    {
+        let db_path = root.join("window2-retagged.sqlite");
+        let (pred_grant, _succ_grant) = seed_pending_handoff_ledger(&db_path, 10);
+        let state = DeviceState::default();
+        {
+            let mut ops = state.operations.lock().unwrap();
+            ops.generation = 11;
+            ops.torque = true;
+            ops.strict_generation_match = true;
+        }
+        let (core, _) = open(&db_path, state.clone(), None);
+        {
+            let ops = state.operations.lock().unwrap();
+            assert_eq!(ops.revoke_all_attempts, vec![10, 11]);
+            assert_eq!(ops.revokes, 1);
+            assert!(!ops.torque, "retagged generation G+1 must be de-energized");
+        }
+        let (mut client, worker) = session(&core);
+        assert_eq!(
+            query(&mut client, OperationKind::Acquire, 2),
+            Outcome::Denied("interrupted during powered handoff recovery".into())
+        );
+        let pred_outcome = query(&mut client, OperationKind::Acquire, 1);
+        assert!(
+            matches!(
+                &pred_outcome,
+                Outcome::Closed {
+                    grant,
+                    handed_back: true,
+                    evidence,
+                    ..
+                } if *grant == pred_grant && evidence.contains("interrupted powered handoff")
+            ),
+            "expected confirmed full-body stop for predecessor, got {pred_outcome:?}"
+        );
+        let fresh = call(
+            &mut client,
+            Request::Acquire {
+                number: 3,
+                binding: "fixture".into(),
+                mode: SETTLEMENT.into(),
+                resources: resources(),
+                until: BootTime::after(Duration::from_secs(2)).unwrap(),
+            },
+        );
+        assert!(
+            matches!(fresh, Outcome::Granted { .. }),
+            "fresh acquire after confirmed recovery should succeed, got {fresh:?}"
+        );
+        drop(client);
+        worker.join().unwrap().unwrap();
+        wait_for_drain(&core);
+        core.join_workers().unwrap();
+    }
+
+    // Case 2 (Window 1): Crash before retag() — backend still active at G.
+    {
+        let db_path = root.join("window1-pre-retag.sqlite");
+        let _ = seed_pending_handoff_ledger(&db_path, 20);
+        let state = DeviceState::default();
+        {
+            let mut ops = state.operations.lock().unwrap();
+            ops.generation = 20;
+            ops.torque = true;
+            ops.strict_generation_match = true;
+        }
+        let (core, _) = open(&db_path, state.clone(), None);
+        {
+            let ops = state.operations.lock().unwrap();
+            assert_eq!(ops.revoke_all_attempts, vec![20]);
+            assert_eq!(ops.revokes, 1);
+            assert!(!ops.torque);
+        }
+        core.drain().unwrap();
+        core.join_workers().unwrap();
+    }
+
+    // Case 3 (Fail-closed + idempotent second restart): Backend restarted cold (generation=0).
+    // Neither G nor G+1 matches -> must fail closed and retain occupancy across restarts.
+    {
+        let db_path = root.join("fail-closed-cold-backend.sqlite");
+        let _ = seed_pending_handoff_ledger(&db_path, 30);
+        for restart in 0..2 {
+            let state = DeviceState::default();
+            {
+                let mut ops = state.operations.lock().unwrap();
+                ops.generation = 0;
+                ops.torque = true;
+                ops.strict_generation_match = true;
+            }
+            let (core, _) = open(&db_path, state.clone(), None);
+            {
+                let ops = state.operations.lock().unwrap();
+                assert_eq!(
+                    ops.revoke_all_attempts,
+                    vec![30, 31],
+                    "restart #{restart} must probe revoke_all on both G and G+1"
+                );
+                assert_eq!(ops.revokes, 0);
+            }
+            let (mut client, worker) = session(&core);
+            assert_eq!(
+                query(&mut client, OperationKind::Acquire, 2),
+                Outcome::Denied("interrupted during powered handoff recovery".into())
+            );
+            let blocked = call(
+                &mut client,
+                Request::Acquire {
+                    number: 10 + restart,
+                    binding: "fixture".into(),
+                    mode: SETTLEMENT.into(),
+                    resources: resources(),
+                    until: BootTime::after(Duration::from_secs(2)).unwrap(),
+                },
+            );
+            assert!(
+                matches!(blocked, Outcome::Denied(_)),
+                "scope must remain fail-closed when neither G nor G+1 can be fenced, got {blocked:?}"
+            );
+            drop(client);
+            worker.join().unwrap().unwrap();
+            assert_eq!(core.drain().unwrap(), ManagedState::NeedsSettlement);
+            drop(core);
+        }
+    }
+
+    // Case 4 (Window 3): Crash after transfer_powered_occupancy() and before publish_grant().
+    // Predecessor holds ManualLocomotionTransferred with successor_generation=41;
+    // successor occupies=1 with outcome=Pending. Reconcile must recover 41 and call revoke_all(41).
+    {
+        let db_path = root.join("window3-post-transfer.sqlite");
+        let source_id = capture_source(&db_path);
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let pred_req = Request::AcquireManualLocomotion {
+            number: 1,
+            binding: "fixture".into(),
+            modes: vec![MODES[1].into()],
+            resources: resources(),
+            until: until.clone(),
+        };
+        let transferred = Outcome::ManualLocomotionTransferred {
+            grant: 1,
+            device_generation: 40,
+            successor_grant: 2,
+            successor_generation: 41,
+        };
+        conn.execute(
+            "INSERT INTO operations(id, source, kind, number, request, outcome, occupies, generation_fenced)
+             VALUES (1, ?1, 'acquire', '1', ?2, ?3, 0, 1)",
+            rusqlite::params![
+                &source_id,
+                serde_json::to_vec(&pred_req).unwrap(),
+                serde_json::to_vec(&transferred).unwrap(),
+            ],
+        )
+        .unwrap();
+        let succ_req = Request::AcquireManualLocomotionHandoff {
+            number: 2,
+            binding: "fixture".into(),
+            modes: vec![MODES[2].into()],
+            resources: resources(),
+            until: until.clone(),
+            predecessor: LocomotionPredecessor {
+                grant: 1,
+                device_generation: 40,
+            },
+        };
+        conn.execute(
+            "INSERT INTO operations(id, source, kind, number, request, outcome, occupies, generation_fenced)
+             VALUES (2, ?1, 'acquire', '2', ?2, ?3, 1, 0)",
+            rusqlite::params![
+                &source_id,
+                serde_json::to_vec(&succ_req).unwrap(),
+                serde_json::to_vec(&Outcome::Pending).unwrap(),
+            ],
+        )
+        .unwrap();
+        drop(conn);
+
+        let state = DeviceState::default();
+        {
+            let mut ops = state.operations.lock().unwrap();
+            ops.generation = 41;
+            ops.torque = true;
+            ops.strict_generation_match = true;
+        }
+        let (core, _) = open(&db_path, state.clone(), None);
+        {
+            let ops = state.operations.lock().unwrap();
+            assert_eq!(ops.revoke_all_attempts, vec![41]);
+            assert_eq!(ops.revokes, 1);
+            assert!(!ops.torque);
+        }
+        let (mut client, worker) = session(&core);
+        let succ_outcome = query(&mut client, OperationKind::Acquire, 2);
+        assert!(
+            matches!(
+                &succ_outcome,
+                Outcome::Closed {
+                    grant: 2,
+                    device_generation: Some(41),
+                    handed_back: true,
+                    ..
+                }
+            ),
+            "expected recovered successor generation 41 to settle cleanly, got {succ_outcome:?}"
+        );
+        drop(client);
+        worker.join().unwrap().unwrap();
+        wait_for_drain(&core);
+        core.join_workers().unwrap();
+    }
+
+    // Case 5 (Full-body stop verification): joint-3 is outside predecessor's 2-joint scope,
+    // yet InterruptedHandoff must reject stop confirmation while joint-3 still reports torque_enabled.
+    {
+        fn joint3_still_enabled(batch: &mut joint::Batch) {
+            for (id, sample) in &mut batch.samples {
+                if *id == 3
+                    && let Ok(fb) = sample
+                {
+                    fb.torque_enabled = true;
+                }
+            }
+        }
+        let db_path = root.join("full-body-joint3-torque-on.sqlite");
+        let _ = seed_pending_handoff_ledger(&db_path, 50);
+        let state = DeviceState::default();
+        {
+            let mut ops = state.operations.lock().unwrap();
+            ops.generation = 51;
+            ops.torque = true;
+            ops.strict_generation_match = true;
+        }
+        *state.stop_feedback.lock().unwrap() = Some(joint3_still_enabled);
+        let (core, _) = open(&db_path, state.clone(), None);
+        {
+            let ops = state.operations.lock().unwrap();
+            assert_eq!(ops.revoke_all_attempts, vec![50, 51]);
+            assert_eq!(ops.revokes, 1);
+        }
+        let (mut client, worker) = session(&core);
+        let pred_outcome = query(&mut client, OperationKind::Acquire, 1);
+        assert!(
+            matches!(
+                &pred_outcome,
+                Outcome::Closed {
+                    grant: 1,
+                    handed_back: false,
+                    ..
+                }
+            ),
+            "joint-3 still energized must keep interrupted handoff fail-closed, got {pred_outcome:?}"
+        );
+        *state.stop_feedback.lock().unwrap() = None;
+        drop(client);
+        worker.join().unwrap().unwrap();
+        assert_eq!(core.drain().unwrap(), ManagedState::Drained);
+        core.join_workers().unwrap();
+    }
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn observation_only_body_streams_inertial_feedback_and_tracks_availability() {
+    let root = std::env::temp_dir().join(format!(
+        "rc-observation-only-body-feedback-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let uid = root.metadata().unwrap().uid();
+    let body = Arc::new(BodyFeedback::new(0.05).unwrap());
+    let state = DeviceState::default();
+    let layout = layout();
+    let joints = layout
+        .joints
+        .iter()
+        .map(|joint| {
+            (
+                joint.name.clone(),
+                JointRange {
+                    device_id: joint.id,
+                    min_rad: -1.0,
+                    max_rad: 1.0,
+                },
+            )
+        })
+        .collect();
+    let core = Core::open_observed_body(
+        BodyObservationBinding {
+            identity: "passive-imu-fixture".into(),
+            joints,
+            max_feedback_age: Duration::from_millis(200),
+            max_sample_span: Duration::from_millis(20),
+            readers: NonZeroUsize::new(1).unwrap(),
+            body_feedback: Some(ObservedBodyFeedback {
+                source: Arc::clone(&body),
+                max_age: Duration::from_millis(500),
+                max_span: Duration::from_millis(50),
+            }),
+        },
+        &root.join("control.sqlite"),
+        || {
+            Ok(Body {
+                state: state.clone(),
+                body: Arc::clone(&body),
+                layout,
+                receipts: BTreeMap::new(),
+                prepared: None,
+            })
+        },
+    )
+    .unwrap();
+    assert_eq!(core.body_feedback_available(), Some(false));
+    let now = Instant::now();
+    body.publish(Some(BodyObservation {
+        first_observed: now,
+        last_observed: now,
+        angular_velocity_rad_per_s: [0.1, -0.2, 0.3],
+        projected_gravity: [0.0, 0.0, -1.0],
+        orientation_wxyz: Some([1.0, 0.0, 0.0, 0.0]),
+    }))
+    .unwrap();
+    assert_eq!(core.body_feedback_available(), Some(true));
+
+    let permit = ObservationPermit {
+        uid,
+        binding: core.observation_binding().to_owned(),
+        feedback: false,
+        receipts: false,
+        body_feedback: true,
+        standby_feedback: true,
+        active: Mutex::new(true),
+        capacity: NonZeroUsize::new(8).unwrap(),
+        check_period: Duration::from_millis(5),
+    };
+    let (client, server) = UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| core.serve_observations(server, &permit));
+        let mut client = Client::from(client);
+        assert!(matches!(
+            client.next_observation().unwrap(),
+            Observation::Started { .. }
+        ));
+        let mut observed_sample = None;
+        for _ in 0..4 {
+            if let Observation::BodyFeedback {
+                sample: Some(sample),
+                ..
+            } = client.next_observation().unwrap()
+            {
+                observed_sample = Some(sample);
+                break;
+            }
+        }
+        let sample = observed_sample.expect("Expected live BodyFeedback in observation_only mode");
+        assert_eq!(sample.angular_velocity_rad_per_s, [0.1, -0.2, 0.3]);
+        assert_eq!(sample.projected_gravity, [0.0, 0.0, -1.0]);
+        assert_eq!(sample.orientation_wxyz, Some([1.0, 0.0, 0.0, 0.0]));
+
+        body.publish(None).unwrap();
+        assert_eq!(core.body_feedback_available(), Some(false));
+        let mut cleared = false;
+        for _ in 0..4 {
+            if matches!(
+                client.next_observation().unwrap(),
+                Observation::BodyFeedback { sample: None, .. }
+            ) {
+                cleared = true;
+                break;
+            }
+        }
+        assert!(cleared, "Expected BodyFeedback withdrawal frame");
+        drop(client);
+        worker.join().unwrap().unwrap();
+    });
+    assert!(state.operations.lock().unwrap().writes.is_empty());
+    assert_eq!(core.drain().unwrap(), ManagedState::Drained);
+    core.join_workers().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn powered_handoff_qualification_failure_resumes_predecessor_without_torque_cut() {
+    struct RejectingHandoffActuation {
+        attempts: Arc<AtomicUsize>,
+    }
+
+    impl BodyActuation<Body> for RejectingHandoffActuation {
+        fn select_mode(
+            &self,
+            _body: &mut Body,
+            _mode: Option<&str>,
+            _end: Instant,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn prepare_actuation(
+            &self,
+            _body: &mut Body,
+            _transaction: Transaction,
+            _end: Instant,
+            _phase: ActuationPhase,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn powered_source_ready(
+            &self,
+            _revocation: &DeviceState,
+            _generation: u64,
+            _stopped_velocity_rad_per_s: f64,
+            _max_feedback_age: Duration,
+        ) -> io::Result<bool> {
+            Ok(true)
+        }
+
+        fn prepare_powered_handoff(
+            &self,
+            _body: &mut Body,
+            _preparation: &PoweredHandoffPreparation,
+            authorize: &dyn Fn() -> io::Result<()>,
+            _mark_mutated: &dyn Fn(),
+            _commit: &mut CommitPoweredHandoff<'_>,
+        ) -> io::Result<u64> {
+            self.attempts.fetch_add(1, Ordering::AcqRel);
+            authorize()?;
+            // Sleep longer than one 20 ms tick to prove paused qualification does not
+            // trip MissingSlot when the predecessor resumes upright.
+            thread::sleep(Duration::from_millis(60));
+            authorize()?;
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "simulated pre-retag entry qualification rejection",
+            ))
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!(
+        "rc-powered-handoff-rollback-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let db_path = root.join("ledger.sqlite");
+    let state = DeviceState::default();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let options = onboard_robot_control_core::BodyOptions::default()
+        .with_body_observations(true)
+        .with_actuation(RejectingHandoffActuation {
+            attempts: Arc::clone(&attempts),
+        });
+    let (core, body) = open_with_options(&db_path, state.clone(), options);
+    let stop_feed = Arc::new(AtomicBool::new(false));
+    let feed_flag = Arc::clone(&stop_feed);
+    let feed_body = Arc::clone(&body);
+    let feeder = thread::spawn(move || {
+        while !feed_flag.load(Ordering::Acquire) {
+            let now = Instant::now();
+            let _ = feed_body.publish(Some(BodyObservation {
+                first_observed: now,
+                last_observed: now,
+                angular_velocity_rad_per_s: [0.0; 3],
+                projected_gravity: [0.0, 0.0, -1.0],
+                orientation_wxyz: Some([1.0, 0.0, 0.0, 0.0]),
+            }));
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    let pred_claim = ExecutionBinding {
+        execution: "exec-pred".into(),
+        ..execution_claim(BootTime::after(Duration::from_secs(10)).unwrap())
+    };
+    let succ_claim = ExecutionBinding {
+        execution: "exec-succ".into(),
+        ..execution_claim(BootTime::after(Duration::from_secs(10)).unwrap())
+    };
+    let (mut pred_client, pred_worker) = session_with_claim(&core, &pred_claim);
+    let (mut succ_client, succ_worker) = session_with_claim(&core, &succ_claim);
+
+    let (pred_id, pred_gen) = acquire_manual_mode(
+        &mut pred_client,
+        MODES[0],
+        BootTime::after(Duration::from_secs(4)).unwrap(),
+    );
+    let enable = call(&mut pred_client, manual_enable(pred_id, 1));
+    assert!(matches!(enable, Outcome::Submitted { .. }), "{enable:?}");
+    let zero = call(
+        &mut pred_client,
+        manual_motion(pred_id, 2, manual_walk(MODES[0], 0.0)),
+    );
+    assert!(
+        matches!(zero, Outcome::Pending | Outcome::ManualMotionAdopted(_)),
+        "expected zero-velocity support acceptance, got {zero:?}"
+    );
+    wait(|| {
+        let out = query(&mut pred_client, OperationKind::Submit, 2);
+        matches!(out, Outcome::ManualMotionAdopted(_)).then_some(())
+    });
+
+    // Wait until predecessor reaches Supporting phase.
+    wait(|| {
+        let status = call(&mut pred_client, Request::QueryLocomotion { number: 1 });
+        matches!(
+            status,
+            Outcome::ManualLocomotionStatus(view)
+                if view.phase == onboard_robot_control_sdk::ManualLocomotionPhase::Supporting
+        )
+        .then_some(())
+    });
+    let writes_before = state.operations.lock().unwrap().writes.len();
+
+    // Attempt a powered handoff whose pre-retag qualification fails.
+    let handoff = call(
+        &mut succ_client,
+        Request::AcquireManualLocomotionHandoff {
+            number: 1,
+            binding: "fixture".into(),
+            modes: vec![MODES[1].into()],
+            resources: resources(),
+            until: BootTime::after(Duration::from_secs(4)).unwrap(),
+            predecessor: LocomotionPredecessor {
+                grant: pred_id,
+                device_generation: pred_gen,
+            },
+        },
+    );
+    assert!(
+        matches!(&handoff, Outcome::Denied(reason) if reason.contains("simulated pre-retag entry qualification rejection")),
+        "expected denied handoff, got {handoff:?}"
+    );
+    assert_eq!(attempts.load(Ordering::Acquire), 1);
+
+    // Torque MUST stay enabled with ZERO revocations!
+    {
+        let ops = state.operations.lock().unwrap();
+        assert!(
+            ops.torque,
+            "failed pre-retag handoff must NOT cut torque on upright predecessor"
+        );
+        assert_eq!(
+            ops.revokes, 0,
+            "failed pre-retag handoff must NOT revoke predecessor"
+        );
+    }
+
+    // Predecessor must resume ticking cleanly and still accept manual velocity commands!
+    thread::sleep(Duration::from_millis(80));
+    let writes_after = state.operations.lock().unwrap().writes.len();
+    assert!(
+        writes_after > writes_before,
+        "predecessor runner must resume ticking after failed handoff rollback ({writes_before} -> {writes_after})"
+    );
+    let follow_up = call(
+        &mut pred_client,
+        manual_motion(pred_id, 3, manual_walk(MODES[0], 0.1)),
+    );
+    assert!(
+        matches!(
+            follow_up,
+            Outcome::Pending | Outcome::ManualMotionAdopted(_)
+        ),
+        "predecessor must remain active and accept commands after rollback, got {follow_up:?}"
+    );
+    wait(|| {
+        let out = query(&mut pred_client, OperationKind::Submit, 3);
+        matches!(out, Outcome::ManualMotionAdopted(_)).then_some(())
+    });
+
+    // Clean explicit release closes predecessor normally.
+    let closed = call(
+        &mut pred_client,
+        Request::Release {
+            number: 1,
+            target: ReleaseTarget::Grant(pred_id),
+        },
+    );
+    assert!(
+        matches!(
+            closed,
+            Outcome::Closed {
+                grant,
+                handed_back: true,
+                ..
+            } if grant == pred_id
+        ),
+        "expected clean release after rollback test, got {closed:?}"
+    );
+    drop(succ_client);
+    drop(pred_client);
+    succ_worker.join().unwrap().unwrap();
+    pred_worker.join().unwrap().unwrap();
+    stop_feed.store(true, Ordering::Release);
+    feeder.join().unwrap();
+    assert_eq!(core.drain().unwrap(), ManagedState::Drained);
+    core.join_workers().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn powered_handoff_succeeds_and_transfers_without_torque_cut() {
+    struct AcceptingHandoffActuation {
+        commits: Arc<AtomicUsize>,
+    }
+
+    impl BodyActuation<Body> for AcceptingHandoffActuation {
+        fn select_mode(
+            &self,
+            _body: &mut Body,
+            _mode: Option<&str>,
+            _end: Instant,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn prepare_actuation(
+            &self,
+            _body: &mut Body,
+            _transaction: Transaction,
+            _end: Instant,
+            _phase: ActuationPhase,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn powered_source_ready(
+            &self,
+            _revocation: &DeviceState,
+            _generation: u64,
+            _stopped_velocity_rad_per_s: f64,
+            _max_feedback_age: Duration,
+        ) -> io::Result<bool> {
+            Ok(true)
+        }
+
+        fn prepare_powered_handoff(
+            &self,
+            body: &mut Body,
+            preparation: &PoweredHandoffPreparation,
+            authorize: &dyn Fn() -> io::Result<()>,
+            _mark_mutated: &dyn Fn(),
+            commit: &mut CommitPoweredHandoff<'_>,
+        ) -> io::Result<u64> {
+            authorize()?;
+            let batch = body.read(preparation.end)?;
+            let state: Box<dyn PolicyState> = Box::new(SequentialPolicyState(0));
+            let next_generation = commit(batch, state, &mut |_valid_through| {
+                let mut ops = body.state.operations.lock().unwrap();
+                assert!(
+                    ops.torque,
+                    "hardware torque must remain enabled across physical retag"
+                );
+                assert_eq!(ops.generation, preparation.predecessor_generation);
+                ops.generation += 1;
+                Ok(ops.generation)
+            })?;
+            self.commits.fetch_add(1, Ordering::AcqRel);
+            Ok(next_generation)
+        }
+    }
+
+    let root =
+        std::env::temp_dir().join(format!("rc-powered-handoff-success-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let db_path = root.join("ledger.sqlite");
+    let state = DeviceState::default();
+    let commits = Arc::new(AtomicUsize::new(0));
+    let options = onboard_robot_control_core::BodyOptions::default()
+        .with_body_observations(true)
+        .with_actuation(AcceptingHandoffActuation {
+            commits: Arc::clone(&commits),
+        });
+    let (core, body) = open_with_options(&db_path, state.clone(), options);
+    let stop_feed = Arc::new(AtomicBool::new(false));
+    let feed_flag = Arc::clone(&stop_feed);
+    let feed_body = Arc::clone(&body);
+    let feeder = thread::spawn(move || {
+        while !feed_flag.load(Ordering::Acquire) {
+            let now = Instant::now();
+            let _ = feed_body.publish(Some(BodyObservation {
+                first_observed: now,
+                last_observed: now,
+                angular_velocity_rad_per_s: [0.0; 3],
+                projected_gravity: [0.0, 0.0, -1.0],
+                orientation_wxyz: Some([1.0, 0.0, 0.0, 0.0]),
+            }));
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    let pred_claim = ExecutionBinding {
+        execution: "exec-pred-ok".into(),
+        ..execution_claim(BootTime::after(Duration::from_secs(10)).unwrap())
+    };
+    let succ_claim = ExecutionBinding {
+        execution: "exec-succ-ok".into(),
+        ..execution_claim(BootTime::after(Duration::from_secs(10)).unwrap())
+    };
+    let (mut pred_client, pred_worker) = session_with_claim(&core, &pred_claim);
+    let (mut succ_client, succ_worker) = session_with_claim(&core, &succ_claim);
+
+    let (pred_id, pred_gen) = acquire_manual_mode(
+        &mut pred_client,
+        MODES[0],
+        BootTime::after(Duration::from_secs(4)).unwrap(),
+    );
+    let enable = call(&mut pred_client, manual_enable(pred_id, 1));
+    assert!(matches!(enable, Outcome::Submitted { .. }), "{enable:?}");
+    let zero = call(
+        &mut pred_client,
+        manual_motion(pred_id, 2, manual_walk(MODES[0], 0.0)),
+    );
+    assert!(
+        matches!(zero, Outcome::Pending | Outcome::ManualMotionAdopted(_)),
+        "expected zero-velocity support acceptance, got {zero:?}"
+    );
+    wait(|| {
+        let out = query(&mut pred_client, OperationKind::Submit, 2);
+        matches!(out, Outcome::ManualMotionAdopted(_)).then_some(())
+    });
+    wait(|| {
+        let status = call(&mut pred_client, Request::QueryLocomotion { number: 1 });
+        matches!(
+            status,
+            Outcome::ManualLocomotionStatus(view)
+                if view.phase == onboard_robot_control_sdk::ManualLocomotionPhase::Supporting
+        )
+        .then_some(())
+    });
+
+    let handoff = call(
+        &mut succ_client,
+        Request::AcquireManualLocomotionHandoff {
+            number: 1,
+            binding: "fixture".into(),
+            modes: vec![MODES[2].into()],
+            resources: resources(),
+            until: BootTime::after(Duration::from_secs(4)).unwrap(),
+            predecessor: LocomotionPredecessor {
+                grant: pred_id,
+                device_generation: pred_gen,
+            },
+        },
+    );
+    let (succ_id, succ_gen) = match handoff {
+        Outcome::ManualLocomotionGranted {
+            grant,
+            device_generation,
+            ..
+        } => (grant, device_generation),
+        other => panic!("expected succeeding powered handoff grant, got {other:?}"),
+    };
+    assert_eq!(commits.load(Ordering::Acquire), 1);
+    assert_eq!(succ_gen, pred_gen + 1);
+
+    // Torque stayed ON with ZERO revocations across the entire live transfer.
+    {
+        let ops = state.operations.lock().unwrap();
+        assert!(ops.torque, "succeeding powered handoff must keep torque ON");
+        assert_eq!(ops.revokes, 0, "succeeding powered handoff must NOT revoke");
+    }
+
+    // Successor immediately accepts manual motion on the new generation.
+    let succ_motion = call(
+        &mut succ_client,
+        manual_motion(succ_id, 2, manual_walk(MODES[2], 0.0)),
+    );
+    assert!(
+        matches!(
+            succ_motion,
+            Outcome::Pending | Outcome::ManualMotionAdopted(_)
+        ),
+        "expected successor manual motion acceptance, got {succ_motion:?}"
+    );
+    wait(|| {
+        let out = query(&mut succ_client, OperationKind::Submit, 2);
+        matches!(out, Outcome::ManualMotionAdopted(_)).then_some(())
+    });
+
+    let closed = call(
+        &mut succ_client,
+        Request::Release {
+            number: 1,
+            target: ReleaseTarget::Grant(succ_id),
+        },
+    );
+    assert!(
+        matches!(
+            closed,
+            Outcome::Closed {
+                grant,
+                handed_back: true,
+                ..
+            } if grant == succ_id
+        ),
+        "expected clean release of handoff successor, got {closed:?}"
+    );
+    drop(succ_client);
+    drop(pred_client);
+    succ_worker.join().unwrap().unwrap();
+    pred_worker.join().unwrap().unwrap();
+    stop_feed.store(true, Ordering::Release);
+    feeder.join().unwrap();
+    assert_eq!(core.drain().unwrap(), ManagedState::Drained);
+    core.join_workers().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn powered_handoff_failed_retag_protects_predecessor_without_resuming() {
+    struct FailingRetagActuation;
+
+    impl BodyActuation<Body> for FailingRetagActuation {
+        fn select_mode(
+            &self,
+            _body: &mut Body,
+            _mode: Option<&str>,
+            _end: Instant,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn prepare_actuation(
+            &self,
+            _body: &mut Body,
+            _transaction: Transaction,
+            _end: Instant,
+            _phase: ActuationPhase,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn powered_source_ready(
+            &self,
+            _revocation: &DeviceState,
+            _generation: u64,
+            _stopped_velocity_rad_per_s: f64,
+            _max_feedback_age: Duration,
+        ) -> io::Result<bool> {
+            Ok(true)
+        }
+
+        fn prepare_powered_handoff(
+            &self,
+            body: &mut Body,
+            preparation: &PoweredHandoffPreparation,
+            authorize: &dyn Fn() -> io::Result<()>,
+            _mark_mutated: &dyn Fn(),
+            commit: &mut CommitPoweredHandoff<'_>,
+        ) -> io::Result<u64> {
+            authorize()?;
+            let batch = body.read(preparation.end)?;
+            let state: Box<dyn PolicyState> = Box::new(SequentialPolicyState(0));
+            commit(batch, state, &mut |_valid_through| {
+                // Simulate a physical retag that partially mutates actuator state (or
+                // advances hardware generation) and then fails before returning to Core.
+                let mut ops = body.state.operations.lock().unwrap();
+                ops.generation += 1;
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "partial physical retag write timed out",
+                ))
+            })
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!(
+        "rc-powered-handoff-failed-retag-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let db_path = root.join("ledger.sqlite");
+    let state = DeviceState::default();
+    state.operations.lock().unwrap().strict_generation_match = true;
+    let options = onboard_robot_control_core::BodyOptions::default()
+        .with_body_observations(true)
+        .with_actuation(FailingRetagActuation);
+    let (core, body) = open_with_options(&db_path, state.clone(), options);
+    let stop_feed = Arc::new(AtomicBool::new(false));
+    let feed_flag = Arc::clone(&stop_feed);
+    let feed_body = Arc::clone(&body);
+    let feeder = thread::spawn(move || {
+        while !feed_flag.load(Ordering::Acquire) {
+            let now = Instant::now();
+            let _ = feed_body.publish(Some(BodyObservation {
+                first_observed: now,
+                last_observed: now,
+                angular_velocity_rad_per_s: [0.0; 3],
+                projected_gravity: [0.0, 0.0, -1.0],
+                orientation_wxyz: Some([1.0, 0.0, 0.0, 0.0]),
+            }));
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    let pred_claim = ExecutionBinding {
+        execution: "exec-pred-retag-fail".into(),
+        ..execution_claim(BootTime::after(Duration::from_secs(10)).unwrap())
+    };
+    let succ_claim = ExecutionBinding {
+        execution: "exec-succ-retag-fail".into(),
+        ..execution_claim(BootTime::after(Duration::from_secs(10)).unwrap())
+    };
+    let (mut pred_client, pred_worker) = session_with_claim(&core, &pred_claim);
+    let (mut succ_client, succ_worker) = session_with_claim(&core, &succ_claim);
+
+    let (pred_id, pred_gen) = acquire_manual_mode(
+        &mut pred_client,
+        MODES[0],
+        BootTime::after(Duration::from_secs(4)).unwrap(),
+    );
+    let enable = call(&mut pred_client, manual_enable(pred_id, 1));
+    assert!(matches!(enable, Outcome::Submitted { .. }), "{enable:?}");
+    let zero = call(
+        &mut pred_client,
+        manual_motion(pred_id, 2, manual_walk(MODES[0], 0.0)),
+    );
+    assert!(matches!(
+        zero,
+        Outcome::Pending | Outcome::ManualMotionAdopted(_)
+    ));
+    wait(|| {
+        let out = query(&mut pred_client, OperationKind::Submit, 2);
+        matches!(out, Outcome::ManualMotionAdopted(_)).then_some(())
+    });
+    wait(|| {
+        let status = call(&mut pred_client, Request::QueryLocomotion { number: 1 });
+        matches!(
+            status,
+            Outcome::ManualLocomotionStatus(view)
+                if view.phase == onboard_robot_control_sdk::ManualLocomotionPhase::Supporting
+        )
+        .then_some(())
+    });
+
+    let handoff = call(
+        &mut succ_client,
+        Request::AcquireManualLocomotionHandoff {
+            number: 1,
+            binding: "fixture".into(),
+            modes: vec![MODES[1].into()],
+            resources: resources(),
+            until: BootTime::after(Duration::from_secs(4)).unwrap(),
+            predecessor: LocomotionPredecessor {
+                grant: pred_id,
+                device_generation: pred_gen,
+            },
+        },
+    );
+    assert!(
+        matches!(&handoff, Outcome::Denied(reason) if reason.contains("partial physical retag write timed out")),
+        "expected denied handoff after failed retag, got {handoff:?}"
+    );
+
+    // Failed retag MUST NOT resume predecessor: torque must be disabled via full-body
+    // InterruptedHandoff protection (falling back to candidate successor generation).
+    {
+        let ops = state.operations.lock().unwrap();
+        assert!(
+            !ops.torque,
+            "failed physical retag must disable torque instead of resuming predecessor"
+        );
+        assert!(
+            ops.revokes > 0,
+            "failed physical retag must invoke hardware revocation"
+        );
+        assert_eq!(
+            ops.revoke_all_attempts,
+            vec![pred_gen, pred_gen + 1],
+            "interrupted handoff protection must try predecessor then candidate successor generation"
+        );
+    }
+
+    // Predecessor grant must now be closed and reject any further motion commands.
+    let follow_up = call(
+        &mut pred_client,
+        manual_motion(pred_id, 3, manual_walk(MODES[0], 0.1)),
+    );
+    assert!(
+        matches!(follow_up, Outcome::Denied(_)),
+        "predecessor must not accept commands after failed physical retag, got {follow_up:?}"
+    );
+
+    drop(succ_client);
+    drop(pred_client);
+    succ_worker.join().unwrap().unwrap();
+    pred_worker.join().unwrap().unwrap();
+    stop_feed.store(true, Ordering::Release);
+    feeder.join().unwrap();
+    assert_eq!(core.drain().unwrap(), ManagedState::Drained);
+    core.join_workers().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }

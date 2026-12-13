@@ -38,10 +38,16 @@ impl Connection<'_> {
 
     pub(super) fn require_open(socket: &UnixStream) -> io::Result<()> {
         let mut peer = Self::peer(socket);
-        // SAFETY: The borrowed stream keeps the descriptor open and poll does
-        // not wait when the timeout is zero.
-        if unsafe { libc::poll(&mut peer, 1, 0) } < 0 {
-            return Err(io::Error::last_os_error());
+        loop {
+            // SAFETY: The borrowed stream keeps the descriptor open and poll does
+            // not wait when the timeout is zero.
+            if unsafe { libc::poll(&mut peer, 1, 0) } >= 0 {
+                break;
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
         }
         if peer.revents != 0 {
             return Err(io::Error::new(
@@ -168,14 +174,15 @@ impl<B: Device> Core<B> {
         }
         if !matches!(
             (operation.kind, condition),
-            (OperationKind::Acquire, WaitCondition::Handback)
-                | (
-                    OperationKind::Submit,
-                    WaitCondition::Receipt
-                        | WaitCondition::WalkFinished
-                        | WaitCondition::TransitionFinished
-                )
-                | (OperationKind::Release, WaitCondition::Receipt)
+            (
+                OperationKind::Acquire,
+                WaitCondition::Handback | WaitCondition::AcquireSettled
+            ) | (
+                OperationKind::Submit,
+                WaitCondition::Receipt
+                    | WaitCondition::WalkFinished
+                    | WaitCondition::TransitionFinished
+            ) | (OperationKind::Release, WaitCondition::Receipt)
         ) {
             return Err(invalid(
                 "wait condition does not apply to the original operation",
@@ -252,8 +259,12 @@ impl<B: Device> Core<B> {
             .iter()
             .filter_map(|mode| mode.body())
             .peekable();
-        inputs.peek()?;
-        Some(inputs.all(|(body, age, span)| body.available(age, span)))
+        if inputs.peek().is_some() {
+            return Some(inputs.all(|(body, age, span)| body.available(age, span)));
+        }
+        self.body_observations
+            .as_ref()
+            .map(crate::observation::BodySource::available)
     }
 
     fn dispatch(
@@ -581,7 +592,7 @@ impl<B: Device> Core<B> {
         else {
             return Ok(outcome);
         };
-        let (sample, authority, powered_handoff_ready) = {
+        let (admitting, sample, authority) = {
             let gate = self.gate.lock().unwrap();
             let Gate::Open(owner) = &gate.phase else {
                 return Ok(Outcome::Pending);
@@ -595,13 +606,18 @@ impl<B: Device> Core<B> {
             let Some(sample) = owner.scheduler.as_ref().and_then(|s| s.manual_sample()) else {
                 return Ok(Outcome::Pending);
             };
-            let ready = self.powered_handoff_ready(gate.admitting, sample.phase, device_generation);
             let Some(authority) = owner.authorized_until().filter(|end| *end > monotonic_ns())
             else {
                 return Ok(Outcome::Pending);
             };
-            (sample, authority, ready)
+            (
+                gate.admitting && gate.powered_handoff.is_none(),
+                sample,
+                authority,
+            )
         };
+        let powered_handoff_ready =
+            self.powered_handoff_ready(admitting, sample.phase, device_generation);
         Ok(Outcome::ManualLocomotionStatus(Box::new(
             api::ManualLocomotionStatus {
                 grant,
@@ -711,6 +727,7 @@ fn wait_satisfied(condition: WaitCondition, outcome: &Outcome) -> bool {
                 ..
             } | Outcome::Denied(_)
         ),
+        WaitCondition::AcquireSettled => !matches!(outcome, Outcome::ReferenceUnconfirmed { .. }),
     }
 }
 

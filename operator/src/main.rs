@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 mimicverse.ai
 // SPDX-License-Identifier: GPL-3.0-only
 
+#![forbid(unsafe_code)]
+
 use onboard_robot_control_sdk::{
     Client, MAX_REQUEST_JSON_BYTES, Operation, OperationKind, ReleaseTarget, Request,
 };

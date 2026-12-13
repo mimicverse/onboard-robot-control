@@ -8,68 +8,25 @@ mod cancel;
 pub use cancel::{BodyCancelReset, ResetProgress};
 pub(crate) use cancel::{CancelResetSlot, ResettingSlot};
 
-use crate::{
-    BodyStopConfirmation, Core, SessionSource,
-    binding::invalid,
-    device::{Acquired, Device},
-    grant::{Gate, Owner, PreparedAcquisition, PreparedDevice},
-    record::Record,
-    session::Connection,
-};
-use onboard_hardware_sdk::Transaction;
+use crate::{Core, SessionSource, device::Device, grant::Gate, record::Record};
 use onboard_robot_control_sdk::{
-    self as api, ActuationPhase, BootTime, ManagementReport, Outcome, SimulationReset,
-    SimulationResetOutcome, SimulationResetTarget,
+    self as api, BootTime, ManagementReport, Outcome, SimulationReset, SimulationResetOutcome,
+    SimulationResetTarget,
 };
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use std::{
     io,
-    os::unix::net::UnixStream,
-    sync::{Arc, RwLock, TryLockError, atomic::Ordering},
-    time::{Duration, Instant},
+    sync::{Arc, RwLock, atomic::Ordering},
+    time::Instant,
 };
 
-/// Qualify the final supported sample and transfer its writer before the device advances.
-pub type CommitPoweredHandoff<'a> = dyn FnMut(
-        onboard_hardware_sdk::joint::Batch,
-        Box<dyn onboard_robot_control_sdk::PolicyState>,
-        &mut dyn FnMut(Instant) -> io::Result<u64>,
-    ) -> io::Result<u64>
-    + 'a;
-
-/// Simulation-only dynamics on the acquisition and original submission paths.
+/// Simulation-only world reset and observation hooks on the control service.
 pub trait BodyDynamics<B: Device>: Send + Sync + 'static {
-    fn select_mode(&self, body: &mut B, mode: Option<&str>, end: Instant) -> io::Result<()>;
-
-    fn prepare_actuation(
-        &self,
-        body: &mut B,
-        transaction: Transaction,
-        end: Instant,
-        phase: ActuationPhase,
-    ) -> io::Result<()>;
-
     fn verify_fresh_world(&self, body: &B, binding: &str) -> io::Result<Instant>;
 
     fn observations(&self, body: &B) -> SimulationObservations;
 
     fn refresh_standby_body(&self, body: &mut B) -> bool;
-
-    fn powered_source_ready(
-        &self,
-        revocation: &B::Revocation,
-        generation: u64,
-        stopped_velocity_rad_per_s: f64,
-        minimum_duration: Duration,
-    ) -> io::Result<bool>;
-
-    fn prepare_powered_handoff(
-        &self,
-        body: &mut B,
-        preparation: &PoweredHandoffPreparation,
-        authorize: &dyn Fn() -> io::Result<()>,
-        commit: &mut CommitPoweredHandoff<'_>,
-    ) -> io::Result<u64>;
 
     fn reset_idle(
         &self,
@@ -87,16 +44,6 @@ pub trait BodyDynamics<B: Device>: Send + Sync + 'static {
         _adopted_at: BootTime,
     ) {
     }
-}
-
-pub struct PoweredHandoffPreparation {
-    pub predecessor_generation: u64,
-    pub next_mode: String,
-    pub axes: Vec<api::PoweredEntryAxis>,
-    pub stopped_velocity_rad_per_s: f64,
-    pub feedback_limit_margin_rad: f64,
-    pub stop_confirmation: BodyStopConfirmation,
-    pub end: Instant,
 }
 
 pub struct SimulationObservationCallbacks {
@@ -145,31 +92,6 @@ impl<B: Device> DynamicsSlot<B> {
         )
     }
 
-    pub(crate) fn select_mode(
-        &self,
-        body: &mut B,
-        mode: Option<&str>,
-        end: Instant,
-    ) -> io::Result<()> {
-        if let Some(dynamics) = &self.0 {
-            dynamics.select_mode(body, mode, end)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn prepare_actuation(
-        &self,
-        body: &mut B,
-        transaction: Transaction,
-        end: Instant,
-        phase: ActuationPhase,
-    ) -> io::Result<()> {
-        self.0.as_ref().map_or_else(
-            || Err(io::ErrorKind::Unsupported.into()),
-            |dynamics| dynamics.prepare_actuation(body, transaction, end, phase),
-        )
-    }
-
     pub(crate) fn capture_confirmation(
         &self,
         body: &mut B,
@@ -192,17 +114,6 @@ impl<B: Device> DynamicsSlot<B> {
 }
 
 pub(crate) struct ObservationsSlot(Option<SimulationObservations>);
-
-pub(crate) struct PoweredHandoffContext<'a> {
-    pub(crate) prior: &'a Owner,
-    pub(crate) linked: Option<api::LocomotionPredecessor>,
-}
-
-impl<'a> PoweredHandoffContext<'a> {
-    pub(crate) fn new(prior: &'a Owner, linked: Option<api::LocomotionPredecessor>) -> Self {
-        Self { prior, linked }
-    }
-}
 
 pub(crate) enum IdleResetEntry {
     New(i64),
@@ -363,17 +274,6 @@ impl Record {
             ));
         }
         tx.commit().map_err(io::Error::other)
-    }
-
-    pub(crate) fn transfer_powered_occupancy(&self, receipt: &Outcome) -> io::Result<()> {
-        let mut db = self.db.lock().unwrap();
-        let tx = db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(io::Error::other)?;
-        Self::write_powered_transfer(&tx, receipt)?;
-        tx.commit().map_err(io::Error::other)?;
-        self.waiters.changed();
-        Ok(())
     }
 }
 
@@ -543,24 +443,12 @@ impl<B: Device> Core<B> {
                         *started = true;
                         Ok(())
                     };
-                    let result = (|| {
-                        let mut device = loop {
-                            if Instant::now() >= end {
-                                return Err(io::ErrorKind::TimedOut.into());
-                            }
-                            match core.ordinary.try_lock() {
-                                Ok(device) => break device,
-                                Err(TryLockError::WouldBlock) => {
-                                    std::thread::sleep(
-                                        Duration::from_millis(1)
-                                            .min(end.saturating_duration_since(Instant::now())),
-                                    );
-                                }
-                                Err(TryLockError::Poisoned(_)) => {
-                                    return Err(io::Error::other("Body device lock failed"));
-                                }
-                            }
-                        };
+                    let result: io::Result<()> = (|| {
+                        let mut device = core.lock_ordinary_until(
+                            end,
+                            "Body idle reset deadline expired waiting for the device owner",
+                            "Body device lock failed",
+                        )?;
                         core.body_dynamics.as_ref().unwrap().reset_idle(
                             &mut device,
                             target.as_ref(),
@@ -582,17 +470,11 @@ impl<B: Device> Core<B> {
                             reason: error.to_string(),
                         },
                     };
-                    while core
-                        .record
-                        .finish_idle_reset(id, &outcome, fenced_owner)
-                        .is_err()
-                    {
-                        if !core.gate.lock().unwrap().admitting {
-                            return;
-                        }
-                        std::thread::sleep(Duration::from_millis(10));
+                    if core.retry_ledger_write_here("idle reset commit", |core| {
+                        core.record.finish_idle_reset(id, &outcome, fenced_owner)
+                    }) {
+                        reservation.verified = outcome == SimulationResetOutcome::Verified;
                     }
-                    reservation.verified = outcome == SimulationResetOutcome::Verified;
                     drop(reservation);
                 });
                 Ok(report(
@@ -601,259 +483,5 @@ impl<B: Device> Core<B> {
                 ))
             }
         }
-    }
-
-    pub(crate) fn powered_handoff_ready(
-        &self,
-        admitting: bool,
-        phase: api::ManualLocomotionPhase,
-        device_generation: u64,
-    ) -> Option<bool> {
-        let dynamics = self.body_dynamics.as_ref()?;
-        if admitting && phase == api::ManualLocomotionPhase::Supporting {
-            self.powered_source_ready(dynamics, device_generation).ok()
-        } else {
-            Some(false)
-        }
-    }
-
-    fn powered_source_ready(
-        &self,
-        dynamics: &dyn BodyDynamics<B>,
-        generation: u64,
-    ) -> io::Result<bool> {
-        let body = self.binding.config.body();
-        dynamics.powered_source_ready(
-            &self.revoke,
-            generation,
-            body.stopped_velocity_rad_per_s,
-            body.max_feedback_age,
-        )
-    }
-
-    pub(crate) fn wait_powered_source(
-        &self,
-        successor: &Owner,
-        predecessor: api::LocomotionPredecessor,
-        connection: &UnixStream,
-        end: Instant,
-    ) -> io::Result<()> {
-        let dynamics = self
-            .body_dynamics
-            .as_ref()
-            .ok_or_else(|| invalid("powered handoff requires a simulation dynamics backend"))?;
-        loop {
-            Connection::require_open(connection)?;
-            {
-                let gate = self.gate.lock().unwrap();
-                let Gate::Open(old) = &gate.phase else {
-                    return Err(invalid("powered handoff requires a live predecessor"));
-                };
-                if !gate.admitting
-                    || Instant::now() >= end
-                    || !old.live()
-                    || old.grant != predecessor.grant
-                    || old.device != Some(predecessor.device_generation)
-                    || old.source == successor.source
-                {
-                    return Err(invalid(
-                        "powered handoff source did not produce fresh stopped feedback",
-                    ));
-                }
-            }
-            if self.powered_source_ready(dynamics, predecessor.device_generation)? {
-                return Ok(());
-            }
-            std::thread::sleep(
-                Duration::from_millis(2).min(end.saturating_duration_since(Instant::now())),
-            );
-        }
-    }
-
-    pub(crate) fn reserve_powered_handoff(
-        &self,
-        next: &Owner,
-        predecessor: api::LocomotionPredecessor,
-        end: Instant,
-    ) -> io::Result<Owner> {
-        if self.body_dynamics.0.is_none() {
-            return Err(invalid(
-                "powered handoff requires a simulation dynamics backend",
-            ));
-        }
-        let mut gate = self.gate.lock().unwrap();
-        let Gate::Open(old) = &gate.phase else {
-            return Err(invalid("powered handoff requires a live predecessor"));
-        };
-        let principal = |source: &str| -> io::Result<serde_json::Value> {
-            let parsed: serde_json::Value = serde_json::from_str(source)?;
-            parsed
-                .get(0)
-                .cloned()
-                .ok_or_else(|| invalid("missing authenticated Skill principal"))
-        };
-        let supported = old
-            .scheduler
-            .as_ref()
-            .and_then(|scheduler| scheduler.manual_sample())
-            .is_some_and(|sample| sample.phase == api::ManualLocomotionPhase::Supporting);
-        if !gate.admitting
-            || gate.reset_reserved
-            || gate.powered_handoff.is_some()
-            || Instant::now() >= end
-            || !old.live()
-            || !supported
-            || old.grant != predecessor.grant
-            || old.device != Some(predecessor.device_generation)
-            || old.source == next.source
-            || principal(&old.source)? != principal(&next.source)?
-            || old.scope.ids() != next.scope.ids()
-        {
-            return Err(invalid(
-                "powered handoff requires the original supporting writer and successor scope",
-            ));
-        }
-        let old = old.clone();
-        self.close_gate(&mut gate.phase, &old, Some(next), false);
-        gate.powered_handoff = Some((old.grant, next.grant));
-        Ok(old)
-    }
-
-    pub(crate) fn acquire_powered_handoff<'a>(
-        &'a self,
-        ordinary: &mut B,
-        prepared: &mut PreparedAcquisition,
-        handoff: &PoweredHandoffContext<'_>,
-        connection: Connection<'_>,
-        admission_end: &mut Instant,
-    ) -> io::Result<PreparedDevice<'a>> {
-        let end = prepared.end;
-        let mode = prepared.mode.as_str();
-        let owner = &mut prepared.owner;
-        let prior = handoff.prior;
-        let linked = handoff.linked;
-        let grant = owner.grant;
-        let dynamics = self.body_dynamics.as_ref().unwrap();
-        let tracking = self.binding.config.modes[owner.mode]
-            .tracking()
-            .ok_or_else(|| invalid("powered handoff requires a receiving policy"))?;
-        let original_end = prior
-            .authorized_until()
-            .and_then(|time| self.instant_at(time))
-            .ok_or_else(|| invalid("powered handoff lost the original deadline"))?;
-        let started = Instant::now();
-        let startup_end = started + tracking.startup_timeout;
-        let preparation_end = end.min(original_end).min(startup_end);
-        let stage_error = |stage: &str, error: io::Error| {
-            let remaining_us =
-                |deadline: Instant| deadline.saturating_duration_since(started).as_micros();
-            io::Error::new(
-                error.kind(),
-                format!(
-                    "Powered handoff {stage}: {error}. Preparation budgets at entry: request {} us, predecessor {} us, mode {} us; elapsed {} us",
-                    remaining_us(end),
-                    remaining_us(original_end),
-                    remaining_us(startup_end),
-                    started.elapsed().as_micros()
-                ),
-            )
-        };
-        *admission_end = preparation_end;
-        let transfer_gate = || {
-            let gate = self.gate.lock().unwrap();
-            if !gate.admitting || gate.powered_handoff != Some((prior.grant, grant)) {
-                return Err(io::Error::from(io::ErrorKind::Interrupted));
-            }
-            if Instant::now() >= preparation_end {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            Ok(gate)
-        };
-        let peers_open = || -> io::Result<()> {
-            Connection::require_open(connection.socket)?;
-            let peer = prior
-                .expiration
-                .as_ref()
-                .and_then(|expiration| expiration.peer.get())
-                .ok_or_else(|| invalid("powered handoff lost original connection"))?;
-            Connection::require_open(peer)
-        };
-        let authorize = || {
-            drop(transfer_gate()?);
-            peers_open()
-        };
-        prior
-            .expiration
-            .as_ref()
-            .unwrap()
-            .wait_for_device(preparation_end)
-            .map_err(|error| stage_error("predecessor device return", error))?;
-        let body = self.binding.config.body();
-        let preparation = PoweredHandoffPreparation {
-            predecessor_generation: prior.device.unwrap(),
-            next_mode: mode.to_owned(),
-            axes: tracking
-                .policy
-                .evaluator
-                .powered_entry()
-                .ok_or_else(|| invalid("receiving policy has no qualified powered entry"))?,
-            stopped_velocity_rad_per_s: body.stopped_velocity_rad_per_s,
-            feedback_limit_margin_rad: body.feedback_limit_margin_rad,
-            stop_confirmation: body.stop_confirmation,
-            end: preparation_end,
-        };
-        let mut prepared = None;
-        let generation = dynamics
-            .prepare_powered_handoff(
-                ordinary,
-                &preparation,
-                &authorize,
-                &mut |batch, state, retag| {
-                    let (tracking, body) =
-                        crate::device::prepare_body(self, owner, Some(state), || Ok(batch))
-                            .map_err(|error| {
-                                io::Error::new(
-                                    error.kind(),
-                                    format!("receiving policy qualification: {error}"),
-                                )
-                            })?;
-                    let qualified = body.as_ref().ok_or_else(|| {
-                        invalid("powered handoff requires qualified body feedback")
-                    })?;
-                    let generation = {
-                        let mut gate = transfer_gate()?;
-                        peers_open()?;
-                        let _feedback = qualified.lock_available()?;
-                        let generation = retag(qualified.valid_through)?;
-                        owner.device = Some(generation);
-                        owner.powered_from = linked;
-                        gate.last_handback = None;
-                        gate.resetting.set_handback_authority(None);
-                        gate.powered_handoff = None;
-                        gate.phase = Gate::Opening(owner.clone());
-                        generation
-                    };
-                    prepared = Some((tracking, body));
-                    Ok(generation)
-                },
-            )
-            .map_err(|error| stage_error("preparation and transfer", error))?;
-        let (prepared_tracking, body) = prepared
-            .ok_or_else(|| invalid("powered handoff returned without qualifying the receiver"))?;
-        self.record.transfer_powered_occupancy(
-            &owner
-                .powered_transfer()
-                .expect("retagged powered successor"),
-        )?;
-        owner.scheduler.as_ref().unwrap().confirm_enable();
-        Ok((
-            Acquired {
-                generation,
-                fence: None,
-                qualification_error: None,
-            },
-            prepared_tracking,
-            body,
-        ))
     }
 }

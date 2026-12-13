@@ -8,8 +8,7 @@ use crate::RuntimeHost;
 use onboard_hardware_sdk::joint::Control as JointControl;
 use onboard_robot_control_core::BodyOptions;
 pub use onboard_robot_control_core::{
-    BodyCancelReset, BodyDynamics, CommitPoweredHandoff, PoweredHandoffPreparation, ResetProgress,
-    SimulationObservations,
+    BodyCancelReset, BodyDynamics, ResetProgress, SimulationObservations,
 };
 
 /// Simulation-only cancellation and physics dynamics hooks supplied by a simulation assembly.

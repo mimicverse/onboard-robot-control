@@ -250,6 +250,7 @@ class World:
         )
         self._drive_settings = self._default_drive_settings
         self._effective_kp = self._drive_settings.kp
+        self._effective_kd = self._drive_settings.kd
         self._default_delay_steps = delay_steps
 
         backlash_joints = _add_backlash_joints(
@@ -262,8 +263,11 @@ class World:
         base, stand = _add_stand_weld(spec, initial_xyz, initial_quat)
 
         model = self._model = spec.compile()
+        self._initial_dof_frictionloss = model.dof_frictionloss.copy()
+        self._initial_dof_damping = model.dof_damping.copy()
         self._floor_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "floor")
         self._contact_geoms = {name: model.geom(name).id for name in support_geoms}
+        self._active_support_geoms = set(self._contact_geoms.values())
         self._default_ccd_iterations = model.opt.ccd_iterations
         self._default_disable_flags = model.opt.disableflags
         self._stand = model.bind(stand).id
@@ -295,8 +299,13 @@ class World:
         if not isfinite(gravity_norm) or gravity_norm == 0:
             raise ValueError("The scene requires finite nonzero gravity")
         self._gravity = model.opt.gravity / gravity_norm
-        low, high = model.jnt_range[ids].T
-        self.joint_limits_rad = model.jnt_range[ids].tolist()
+        limits = np.where(
+            model.jnt_limited[ids, None].astype(bool),
+            model.jnt_range[ids],
+            np.array([-np.inf, np.inf]),
+        )
+        low, high = limits.T
+        self.joint_limits_rad = limits.tolist()
         if not (np.isfinite(home).all() and np.all((low <= home) & (home <= high))):
             raise ValueError("The initial joint pose is outside the scene limits")
 
@@ -337,7 +346,13 @@ class World:
             backlash_joints=self._backlash_joints,
         )
 
-    def select_actuation(self, settings: dict[str, Any] | None, held_target: np.ndarray) -> None:
+    def select_actuation(
+        self,
+        settings: dict[str, Any] | None,
+        held_target: np.ndarray,
+        *,
+        preserve_state: bool = False,
+    ) -> None:
         if settings is None:
             drive_settings = self._default_drive_settings
             delay = self._default_delay_steps
@@ -348,6 +363,31 @@ class World:
                 vin=float(settings.get("vin", self._default_drive_settings.vin)),
             )
             delay = settings["delay_steps"]
+        if preserve_state:
+            # Live powered handoff: update drive parameters in place to preserve
+            # derivative error history, previous torque, and in-flight delay pipeline.
+            if drive_settings != self._drive_settings:
+                self._drive.update_parameters(
+                    kp_gain=drive_settings.kp,
+                    kd_gain=drive_settings.kd,
+                    vin=drive_settings.vin,
+                )
+                self._drive_settings = drive_settings
+            else:
+                self._drive.reset_gains()
+            self._select_contacts(None if settings is None else settings.get("contacts"))
+            self._effective_kp = drive_settings.kp
+            self._effective_kd = drive_settings.kd
+            self._delay_steps = delay
+            if delay == 0:
+                self._targets.clear()
+            else:
+                while len(self._targets) > delay:
+                    self._targets.popleft()
+                while len(self._targets) < delay:
+                    self._targets.append((None, held_target.copy()))
+            return
+
         if drive_settings != self._drive_settings:
             motor = configure_actuator(
                 self._motor_template,
@@ -355,12 +395,15 @@ class World:
                 kd_gain=drive_settings.kd,
                 vin=drive_settings.vin,
             )
+            stall = motor.nominal_stall_torque_nm()
+            self._model.actuator_forcerange[self._actuator_ids[self._body_axes]] = (-stall, stall)
             self._drive = self._new_drive(motor)
             self._drive_settings = drive_settings
         else:
             self._drive.reset_gains()
         self._select_contacts(None if settings is None else settings.get("contacts"))
         self._effective_kp = drive_settings.kp
+        self._effective_kd = drive_settings.kd
         self._delay_steps = delay
         self.prime(held_target)
 
@@ -369,6 +412,7 @@ class World:
         model.opt.ccd_iterations = self._default_ccd_iterations
         model.opt.disableflags = self._default_disable_flags
         support = self._contact_geoms if settings is None else settings["support_geoms"]
+        self._active_support_geoms = {self._contact_geoms[name] for name in support}
         if settings is not None:
             model.opt.ccd_iterations = settings["ccd_iterations"]
             multi_ccd = int(mujoco.mjtDisableBit.mjDSBL_MULTICCD)
@@ -384,13 +428,10 @@ class World:
             model.geom_condim[index] = 3 if enabled else 1
             model.geom_priority[index] = floor_priority + 1 if enabled else 0
 
-    def set_body_kp(self, kp: int) -> None:
-        base_kp = self._drive_settings.kp
-        if base_kp:
-            self._drive.set_gains(kp_scale=kp / base_kp)
-        elif kp != 0:
-            raise ValueError("An enabled controller cannot scale a zero proportional gain")
+    def set_body_gains(self, kp: int, kd: int) -> None:
+        self._drive.set_gains(kp_gain=kp, kd_gain=kd)
         self._effective_kp = kp
+        self._effective_kd = kd
 
     def disable_torque(self, torque_off: np.ndarray) -> None:
         self._data.ctrl[self._actuator_ids[torque_off]] = 0.0
@@ -403,7 +444,7 @@ class World:
     ) -> np.ndarray:
         expected = self._initial_qpos.copy()
         limits = np.asarray(self.joint_limits_rad)[self._body_axes]
-        if not np.all((limits[:, 0] <= home) & (home <= limits[:, 1])):
+        if not (np.isfinite(home).all() and np.all((limits[:, 0] <= home) & (home <= limits[:, 1]))):
             raise ValueError("The reset pose exceeds the scene joint limits")
         root = self._root_qpos
         expected[root : root + 3] = xyz
@@ -415,6 +456,8 @@ class World:
         expected = self._initial_qpos if pose is None else pose
         data = self._data
         elapsed = data.time
+        self._model.dof_frictionloss[:] = self._initial_dof_frictionloss
+        self._model.dof_damping[:] = self._initial_dof_damping
         mujoco.mj_resetData(self._model, data)
         data.time = elapsed
         root = self._root_qpos
@@ -437,6 +480,8 @@ class World:
             not data.eq_active[self._stand]
             or not np.array_equal(data.qpos, expected)
             or not np.array_equal(self._model.eq_data[self._stand, 3:10], expected[root : root + 7])
+            or not np.array_equal(self._model.dof_frictionloss, self._initial_dof_frictionloss)
+            or not np.array_equal(self._model.dof_damping, self._initial_dof_damping)
             or np.any(data.qvel)
             or np.any(data.ctrl)
         ):
@@ -450,7 +495,7 @@ class World:
         if data.eq_active[self._stand] or self._floor_id < 0:
             return False
         floor = self._floor_id
-        support = set(self._contact_geoms.values())
+        support = self._active_support_geoms
         force = np.empty(6)
         for index, contact in enumerate(data.contact):
             if not (
@@ -472,7 +517,7 @@ class World:
     def _target_settings(self) -> tuple[int, int, float, int, float]:
         return (
             self._effective_kp,
-            self._drive_settings.kd,
+            self._effective_kd,
             self._drive_settings.vin,
             self._delay_steps,
             self.timestep,

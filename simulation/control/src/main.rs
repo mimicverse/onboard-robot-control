@@ -13,9 +13,9 @@ mod substep_trace;
 use onboard_hardware_sdk::joint::{Binding, Joint};
 use onboard_robot_control_assembly as locomotion;
 use onboard_robot_control_runtime::{
-    BodyAssembly, BodyFeedback, BodyPrepareContext, BodyStopConfirmation, BodyStopRead,
-    BodyTrackingPolicy, JointRange, PolicyPreparer, PreparedBody, ReferenceKind, RuntimeHost,
-    SimulationHooks,
+    BodyActuation, BodyAssembly, BodyFeedback, BodyPrepareContext, BodyStopConfirmation,
+    BodyStopRead, BodyTrackingPolicy, JointRange, PolicyPreparer, PreparedBody, ReferenceKind,
+    RuntimeHost, SimulationHooks,
 };
 use rustix::thread::CpuSet;
 use serde::{Deserialize, Serialize};
@@ -146,9 +146,11 @@ impl Hardware {
 
     fn bind_mode_actuation<'a>(
         &mut self,
+        all_modes: &[String],
         policies: impl IntoIterator<Item = (&'a str, &'a locomotion::LocomotionProfile)>,
     ) -> io::Result<()> {
         let policies: BTreeMap<_, _> = policies.into_iter().collect();
+        let all_mode_set: BTreeSet<&str> = all_modes.iter().map(String::as_str).collect();
         let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
         for (mode, poses) in &mut self.reset_poses {
             if !policies.contains_key(mode.as_str()) {
@@ -156,6 +158,30 @@ impl Hardware {
             }
             poses.normalize()?;
         }
+        let default_kp = self
+            .scenario
+            .get("actuator")
+            .and_then(|v| v.get("kp_gain"))
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && (v.fract() == 0.0) && (0.0..=254.0).contains(v))
+            .map(|v| v.round() as i64);
+        let default_kd = self
+            .scenario
+            .get("actuator")
+            .and_then(|v| v.get("kd_gain"))
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && (v.fract() == 0.0) && (0.0..=254.0).contains(v))
+            .map(|v| v.round() as i64);
+        let default_vin = self
+            .scenario
+            .get("actuator")
+            .and_then(|v| v.get("vin"))
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite());
+        let default_delay = self
+            .scenario
+            .get("actuation_delay_steps")
+            .and_then(|v| v.as_i64());
         let Some(configured) = self.scenario.get_mut("mode_actuation") else {
             if policies
                 .values()
@@ -169,12 +195,38 @@ impl Hardware {
             .as_object_mut()
             .ok_or_else(|| invalid("Invalid mode actuation"))?;
         if modes.is_empty()
-            || modes.len() != policies.len()
+            || !modes
+                .keys()
+                .all(|name| all_mode_set.contains(name.as_str()))
             || !policies.keys().all(|name| modes.contains_key(*name))
         {
             return Err(invalid(
-                "Mode actuation must configure every tracking mode exactly once",
+                "Mode actuation must configure every tracking mode and only declared modes",
             ));
+        }
+        // Materialize an explicit, complete, immutable actuation entry for every declared
+        // non-tracking mode (e.g., single_joint) at bind time so runtime mode selection never
+        // falls back to implicit state or inherits a prior mode's gains.
+        for mode_name in all_modes {
+            if modes.contains_key(mode_name) {
+                continue;
+            }
+            let (Some(kp), Some(kd), Some(vin), Some(delay)) =
+                (default_kp, default_kd, default_vin, default_delay)
+            else {
+                return Err(invalid(
+                    "Default actuator settings are required to expand non-tracking mode actuation",
+                ));
+            };
+            modes.insert(
+                mode_name.clone(),
+                serde_json::json!({
+                    "kp_gain": kp,
+                    "kd_gain": kd,
+                    "delay_steps": delay,
+                    "vin": vin,
+                }),
+            );
         }
         for (name, policy) in &policies {
             let configured = modes
@@ -477,6 +529,7 @@ fn main() -> io::Result<()> {
         >(&fs::read(config)?, mode)?;
         selected.body.verify_run_binding(&selected.binding)?;
         selected.body.bind_mode_actuation(
+            &selected.modes,
             std::iter::once((mode, &selected.policy)).chain(
                 selected
                     .peers
@@ -568,6 +621,7 @@ impl BodyAssembly for SimulationAssembly {
     type Backend = body::Body;
     type Policy = locomotion::LocomotionProfile;
     type Setup = locomotion::Setup<Attitude>;
+    type BodySource = onboard_robot_control_runtime::NoBodySource;
 
     fn validate_endpoints(hardware: &Hardware, reserved: &BTreeSet<PathBuf>) -> io::Result<()> {
         if hardware.motion.as_ref().is_some_and(|settings| {
@@ -603,6 +657,7 @@ impl BodyAssembly for SimulationAssembly {
             binding,
             stop_confirmation,
             feedback_limit_margin_rad,
+            modes,
             policies,
             ..
         } = context
@@ -614,6 +669,7 @@ impl BodyAssembly for SimulationAssembly {
         };
         hardware.verify_run_binding(binding)?;
         hardware.bind_mode_actuation(
+            &modes,
             policies
                 .iter()
                 .map(|mode| (mode.name.as_str(), mode.policy)),
@@ -696,6 +752,10 @@ impl BodyAssembly for SimulationAssembly {
                 policy.prepare(&inputs, walk)
             },
         ))
+    }
+
+    fn body_actuation(&mut self) -> Option<Box<dyn BodyActuation<Self::Backend>>> {
+        Some(Box::new(body::SimulationActuation))
     }
 
     fn simulation_hooks(&mut self) -> SimulationHooks<Self::Backend> {
