@@ -5,7 +5,6 @@
 
 mod completion;
 mod engine;
-pub mod multi_input;
 mod onnx;
 pub mod startup;
 mod transition;
@@ -624,10 +623,6 @@ impl LocomotionPolicy {
         Ok(self)
     }
 
-    pub fn startup_profile(&self) -> Option<&startup::StartupProfile> {
-        self.startup.as_deref()
-    }
-
     pub fn bind_velocity_orientation(&mut self, minimum_alignment: f64) -> io::Result<()> {
         if self.walk_entry.is_none() || !(-1.0..1.0).contains(&minimum_alignment) {
             return Err(invalid("Invalid velocity policy gravity alignment"));
@@ -676,24 +671,6 @@ impl LocomotionPolicy {
             axis.bind_goal_range(range)?;
         }
         Ok(self)
-    }
-
-    /// Return the calibrated entry commands in the prepared body order.
-    /// A transition binds these independently of its measured joint pose.
-    pub fn entry_hold_targets(&self) -> io::Result<Vec<f64>> {
-        self.axes
-            .iter()
-            .map(|axis| {
-                let target = axis.reset_target.unwrap_or(f64::from(axis.home));
-                let [low, high] = axis.bounds.ok_or_else(missing)?;
-                if !(low..=high).contains(&target) {
-                    return Err(invalid(
-                        "Entry holding target is outside the bound joint range",
-                    ));
-                }
-                Ok(target)
-            })
-            .collect()
     }
 
     /// Bind the final plan segment to the receiving mode's loaded entry pose.

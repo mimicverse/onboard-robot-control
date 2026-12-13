@@ -388,7 +388,7 @@ Run `ci/check.sh` from a clean checkout to produce the Robot Control SDK,
 Core and managed host source archives. The managed host
 `onboard-robot-control-runtime` uses the Hardware Interface SDK and the
 same-layer Core and SDK. Concrete assemblies bind `RuntimeHost::run_body` (by
-implementing `BodyAssembly`) or `run_gimbal` to their `joint::Control` or
+implementing `BodyAssembly`) or `run_gimbal_with_body` to their `joint::Control` or
 `gimbal::Control` implementation.
 
 ```rust,ignore
@@ -497,7 +497,7 @@ grant window. Core rechecks the resource scope and cutoff at acquisition.
 
 ## Managed gimbal scope
 
-Use `run_gimbal` for an independent assembled gimbal control service. Its
+Use `run_gimbal_with_body` for an assembled gimbal control service. Its
 profile provides the gimbal type in `hardware`, separate sockets and ledger,
 and only gimbal modes. The assembly supplies the device endpoint, identity,
 firmware, watchdog and receipt capacity and prepares the gimbal driver with

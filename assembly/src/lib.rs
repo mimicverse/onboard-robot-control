@@ -4,9 +4,6 @@
 #![forbid(unsafe_code)]
 
 pub use onboard_robot_control_locomotion::LocomotionPolicy;
-pub use onboard_robot_control_locomotion::multi_input::{
-    MultiInputContract, MultiInputEngine, NamedTensorInput,
-};
 pub use onboard_robot_control_locomotion::startup::{
     StartupPolicyKind, StartupProfile, StartupReferenceRow,
 };
@@ -406,16 +403,6 @@ impl LocomotionProfile {
             policy = policy.with_startup_profile(startup)?;
         }
         Ok(policy)
-    }
-
-    /// Load a rank-N / multi-input ONNX policy engine (e.g. motion-tracking or SONIC models).
-    pub fn load_multi_input_engine(
-        model: &Path,
-        contract: MultiInputContract,
-        inference_threads: NonZeroUsize,
-    ) -> io::Result<MultiInputEngine> {
-        let bytes = fs::read(model)?;
-        MultiInputEngine::load(&bytes, contract, inference_threads)
     }
 
     pub fn prepare(

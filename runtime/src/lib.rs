@@ -284,20 +284,6 @@ pub fn qualified_body_policy<
     config.body_policy(mode)
 }
 
-/// Run one physically independent gimbal binding through the same managed
-/// lifecycle. The assembly verifies device identity without acquiring the writer.
-pub fn run_gimbal<Input, Backend>(
-    validate_endpoints: impl FnOnce(&Input, &BTreeSet<PathBuf>) -> io::Result<()>,
-    prepare: impl FnOnce(Input) -> io::Result<Backend>,
-) -> io::Result<()>
-where
-    Input: DeserializeOwned,
-    Backend: gimbal::Control + Send + 'static,
-    Backend::Fence: 'static,
-{
-    RuntimeHost::command_line().run_gimbal(validate_endpoints, |input, _| prepare(input))
-}
-
 /// Run the existing gimbal binding with optional samples from the installed attitude source.
 pub fn run_gimbal_with_body<Input, Backend>(
     validate_endpoints: impl FnOnce(&Input, &BTreeSet<PathBuf>) -> io::Result<()>,
@@ -545,30 +531,6 @@ impl<'a> RuntimeHost<'a> {
                     options,
                 )
             },
-        )
-    }
-
-    /// Run a managed gimbal binding with the configured absolute startup deadline.
-    pub fn run_gimbal<Input, Backend>(
-        self,
-        validate_endpoints: impl FnOnce(&Input, &BTreeSet<PathBuf>) -> io::Result<()>,
-        prepare: impl FnOnce(Input, Instant) -> io::Result<Backend>,
-    ) -> io::Result<()>
-    where
-        Input: DeserializeOwned,
-        Backend: gimbal::Control + Send + 'static,
-        Backend::Fence: 'static,
-    {
-        self.run_gimbal_with_body(
-            validate_endpoints,
-            |_| Ok(()),
-            |_, _| {
-                Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "gimbal body joints require a configured attitude source",
-                ))
-            },
-            |input, startup| Ok((prepare(input, startup)?, None)),
         )
     }
 
