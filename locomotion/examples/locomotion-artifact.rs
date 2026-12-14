@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use onboard_robot_control_locomotion::{
-    ACTIONS, Joint, Runtime, TransitionDirection, TransitionLimits, TransitionSource, WalkEntry,
+    ACTIONS, EntryGate, Joint, Runtime, SelfContainedTransition, TransitionDirection,
+    TransitionLimits, TransitionSource,
 };
 use onboard_robot_control_sdk::ControlPolicy;
 use serde::Deserialize;
@@ -31,7 +32,7 @@ struct Posture {
 fn usage() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "usage: locomotion-artifact RUNTIME MODEL JOINTS THREADS export VERSION | check MANIFEST ENTRY | export-transition VERSION POSTURE | check-transition MANIFEST POSTURE",
+        "usage: locomotion-artifact RUNTIME MODEL JOINTS THREADS export VERSION | check MANIFEST ENTRY | export-transition VERSION POSTURE | check-transition MANIFEST POSTURE | export-self-contained VERSION | check-self-contained MANIFEST ENTRY SOURCE",
     )
 }
 
@@ -59,11 +60,35 @@ fn main() -> io::Result<()> {
             writeln!(output)
         }
         (Some("check"), [entry]) => {
-            let entry: WalkEntry = serde_json::from_slice(&fs::read(entry)?)?;
+            let entry: EntryGate = serde_json::from_slice(&fs::read(entry)?)?;
             let policy = runtime.load(model, Path::new(value), entry, &joints, threads)?;
             let digest = policy
                 .model_sha256()
                 .ok_or_else(|| io::Error::other("qualified Walk policy has no model digest"))?;
+            writeln!(output, "{digest}")
+        }
+        (Some("export-self-contained"), []) => {
+            let version = value.to_str().ok_or_else(usage)?;
+            output
+                .write_all(&runtime.export_self_contained_transition_manifest(
+                    model, version, &joints, threads,
+                )?)?;
+            writeln!(output)
+        }
+        (Some("check-self-contained"), [entry, source]) => {
+            let entry: EntryGate = serde_json::from_slice(&fs::read(entry)?)?;
+            let source: SelfContainedTransition = serde_json::from_slice(&fs::read(source)?)?;
+            let policy = runtime.load_self_contained_transition(
+                model,
+                Path::new(value),
+                source,
+                entry,
+                &joints,
+                threads,
+            )?;
+            let digest = policy
+                .model_sha256()
+                .ok_or_else(|| io::Error::other("qualified posture policy has no model digest"))?;
             writeln!(output, "{digest}")
         }
         (Some(action @ ("export-transition" | "check-transition")), [posture]) => {

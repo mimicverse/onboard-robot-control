@@ -3,7 +3,9 @@
 
 use crate::{
     ACTIONS, Axis, COMMAND, Contract, HISTORY, Joint, Manifest, OBSERVATIONS, POSITION, TensorSpec,
-    invalid, transition::Material,
+    entry::{EntryGate, QualifiedEntryGate},
+    invalid,
+    transition::Material,
 };
 use libloading::Library;
 use ort::{
@@ -71,16 +73,24 @@ pub(super) struct Engine {
     run: RunOptions<HasSelectedOutputs>,
 }
 
+pub(super) struct QualifiedModel<'a> {
+    pub bytes: &'a [u8],
+    pub digest: String,
+    pub metadata: &'a crate::onnx::Metadata,
+    pub contract: Contract,
+}
+
 impl Engine {
     pub fn load(
-        model: &[u8],
+        model: QualifiedModel<'_>,
         model_version: &str,
-        digest: String,
         expected: Option<&Manifest>,
         joints: &[Joint<'_>; ACTIONS],
         threads: NonZeroUsize,
         transition: Option<&Material>,
-    ) -> io::Result<(Self, [Axis; ACTIONS], Manifest)> {
+        entry: Option<&EntryGate>,
+    ) -> io::Result<(Self, [Axis; ACTIONS], Manifest, Option<QualifiedEntryGate>)> {
+        let contract = model.contract;
         let session = Session::builder()
             .map_err(io::Error::other)?
             .with_no_environment_execution_providers()
@@ -91,33 +101,43 @@ impl Engine {
             .map_err(|error| io::Error::other(error.to_string()))?
             .with_intra_op_spinning(false)
             .map_err(|error| io::Error::other(error.to_string()))?
-            .commit_from_memory(model)
+            .commit_from_memory(model.bytes)
             .map_err(io::Error::other)?;
         let input_spec = tensor_spec(session.inputs(), OBSERVATIONS)?;
         let output_spec = tensor_spec(session.outputs(), ACTIONS)?;
         let metadata = session.metadata().map_err(io::Error::other)?;
-        let contract = if transition.is_some() {
-            Contract::Transition
-        } else {
-            Contract::Velocity
-        };
-        let manifest = Manifest::inspect(
+        let (inspected, declared_delays) = Manifest::inspect(
             model_version,
-            digest,
+            model.digest,
             input_spec,
             output_spec,
             &metadata,
+            model.metadata,
             contract,
         )?;
-        if let Some(expected) = expected {
-            expected.match_model(&manifest)?;
+        let manifest = if let Some(expected) = expected {
+            expected.match_model(&inspected, declared_delays)?;
+            expected.clone()
         } else {
-            manifest.validate(contract)?;
-        }
+            if declared_delays[0].is_none() || declared_delays[1].is_none() {
+                return Err(invalid(
+                    "Exporting a Walk manifest requires explicit ONNX delay_actor_body_one_tick and delay_joint_velocity_one_tick metadata",
+                ));
+            }
+            inspected.validate(contract)?;
+            inspected
+        };
         let mut axes = manifest.bind(joints, &metadata)?;
-        if let Some(transition) = transition {
-            transition.bind(&manifest.action_joints, &mut axes)?;
-        }
+        let qualified_entry = match (transition, entry) {
+            (Some(material), None) => Some(material.bind(&manifest.action_joints, &mut axes)?),
+            (None, Some(spec)) => Some(QualifiedEntryGate::from_spec(spec, &axes)?),
+            (None, None) => None,
+            (Some(_), Some(_)) => {
+                return Err(invalid(
+                    "trajectory transition defines its own entry gate from reference",
+                ));
+            }
+        };
         drop(metadata);
         let allocator = Allocator::default();
         let input = Tensor::new(&allocator, [1, OBSERVATIONS]).map_err(io::Error::other)?;
@@ -130,25 +150,30 @@ impl Engine {
             input,
             run,
         };
-        let mut upright = [0.0; OBSERVATIONS];
-        upright[5] = -1.0;
-        if let Some(transition) = transition {
-            let command = transition.motion.command(Duration::ZERO);
-            let (sin, cos) = command[1].sin_cos();
-            upright[3] = sin;
-            upright[5] = -cos;
-            for axis in &axes {
-                let entry = axis
-                    .entry
-                    .ok_or_else(|| invalid("transition warmup requires entry joints"))?
-                    as f32;
-                upright[POSITION + axis.position] = entry - axis.home;
-                upright[HISTORY + axis.action] = (entry - axis.offset) / axis.scale;
+        let mut warmup = [0.0; OBSERVATIONS];
+        warmup[5] = -1.0;
+        if let Some(gate) = &qualified_entry {
+            let g = gate.primary_gravity();
+            warmup[3] = g[0] as f32;
+            warmup[4] = g[1] as f32;
+            warmup[5] = g[2] as f32;
+            let positions = gate.primary_positions();
+            for (index, axis) in axes.iter().enumerate() {
+                let pos = positions[index] as f32;
+                warmup[POSITION + axis.position] = pos - axis.home;
+                if matches!(
+                    contract,
+                    Contract::TrajectoryTransition | Contract::SelfContainedTransition
+                ) {
+                    warmup[HISTORY + axis.action] = (pos - axis.offset) / axis.scale;
+                }
             }
-            upright[COMMAND..].copy_from_slice(&command);
         }
-        prepared.run(&upright)?;
-        Ok((prepared, axes, manifest))
+        if let Some(transition) = transition {
+            warmup[COMMAND..].copy_from_slice(&transition.motion.command(Duration::ZERO));
+        }
+        prepared.run(&warmup)?;
+        Ok((prepared, axes, manifest, qualified_entry))
     }
 
     pub fn run(&mut self, input: &[f32; OBSERVATIONS]) -> io::Result<[f32; ACTIONS]> {

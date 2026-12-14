@@ -5,13 +5,17 @@
 
 mod completion;
 mod engine;
+pub mod entry;
 mod onnx;
-pub mod startup;
 mod transition;
 
 pub use crate::completion::SettlingLimits;
 use crate::engine::Engine;
-pub use crate::transition::{TransitionDirection, TransitionLimits, TransitionSource};
+use crate::entry::QualifiedEntryGate;
+pub use crate::entry::{EntryGate, EntryPoseSpec, EntryPosesFile, EntryReport};
+pub use crate::transition::{
+    SelfContainedTransition, TransitionDirection, TransitionLimits, TransitionSource,
+};
 use onboard_robot_control_sdk::{
     ActuationPhase, BodyObservation, ControlPolicy, FragmentOutput, JointFeedback, MotionStage,
     PolicyObservation, PolicyReference, PolicySnapshot, PolicyState, PrefixRequirement,
@@ -42,46 +46,78 @@ const HOME_RAMP_WORDS: usize = ACTIONS;
 const CONTRACT: &str = "onboard-walk-78x23-v1";
 const TERMS: &str = "base_ang_vel,projected_gravity,joint_pos,joint_vel,actions,command";
 const UNITS: [&str; 6] = ["rad/s", "unit", "rad", "rad/s", "unit", "m/s,m/s,rad/s"];
-const RESET: &str = "zero_action_current_velocity_then_previous";
+const RESET_ZERO_ACTION: &str = "zero_action_current_velocity_then_previous";
+const RESET_ENTRY_POSITION: &str = "entry_position_current_velocity_then_previous_target";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ActionHistoryReset {
+    ZeroAction,
+    EntryPosition,
+}
+
+impl ActionHistoryReset {
+    fn parse(value: &str) -> io::Result<Self> {
+        match value {
+            RESET_ZERO_ACTION => Ok(Self::ZeroAction),
+            RESET_ENTRY_POSITION => Ok(Self::EntryPosition),
+            _ => Err(invalid("unsupported policy reset strategy in manifest")),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ZeroAction => RESET_ZERO_ACTION,
+            Self::EntryPosition => RESET_ENTRY_POSITION,
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
-enum Contract {
+pub(crate) enum Contract {
     Velocity,
-    Transition,
+    TrajectoryTransition,
+    SelfContainedTransition,
 }
 
 impl Contract {
     fn name(self) -> &'static str {
         match self {
             Self::Velocity => CONTRACT,
-            Self::Transition => "onboard-transition-78x23-v1",
+            Self::TrajectoryTransition | Self::SelfContainedTransition => {
+                "onboard-transition-78x23-v1"
+            }
         }
     }
 
     fn semantics(self) -> &'static str {
         match self {
             Self::Velocity => "forward_m_per_s,lateral_m_per_s,yaw_rad_per_s",
-            Self::Transition => transition::SEMANTICS,
+            Self::TrajectoryTransition => transition::SEMANTICS,
+            Self::SelfContainedTransition => transition::ZERO_COMMAND_SEMANTICS,
         }
     }
 
     fn units(self) -> [&'static str; 6] {
         let mut units = UNITS;
-        if matches!(self, Self::Transition) {
-            units[5] = "unit,rad,m";
+        match self {
+            Self::Velocity => {}
+            Self::TrajectoryTransition => units[5] = "unit,rad,m",
+            Self::SelfContainedTransition => units[5] = "unit,unit,unit",
         }
         units
     }
 
-    fn reset(self) -> &'static str {
+    fn reset(self) -> ActionHistoryReset {
         match self {
-            Self::Velocity => RESET,
-            Self::Transition => "entry_position_current_velocity_then_previous_target",
+            Self::Velocity => ActionHistoryReset::ZeroAction,
+            Self::TrajectoryTransition | Self::SelfContainedTransition => {
+                ActionHistoryReset::EntryPosition
+            }
         }
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
     contract: String,
@@ -95,9 +131,11 @@ struct Manifest {
     velocity_joints: [String; ACTIONS],
     action_joints: [String; ACTIONS],
     reset: String,
+    delay_actor_body_one_tick: bool,
+    delay_joint_velocity_one_tick: bool,
 }
 
-#[derive(Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct TensorSpec {
     name: String,
@@ -126,9 +164,7 @@ struct Axis {
     offset: f32,
     scale: f32,
     bounds: Option<[f64; 2]>,
-    entry: Option<f64>,
-    bipedal_home: Option<f64>,
-    reset_target: Option<f64>,
+    handoff_target: Option<f64>,
 }
 
 impl Axis {
@@ -157,6 +193,29 @@ pub struct Runtime {
     _installed: (),
 }
 
+enum PolicyKind<'a> {
+    Velocity {
+        entry: Option<&'a EntryGate>,
+    },
+    TrajectoryTransition {
+        source: TransitionSource<'a>,
+    },
+    SelfContainedTransition {
+        source: Option<SelfContainedTransition>,
+        entry: Option<&'a EntryGate>,
+    },
+}
+
+impl PolicyKind<'_> {
+    fn contract(&self) -> Contract {
+        match self {
+            Self::Velocity { .. } => Contract::Velocity,
+            Self::TrajectoryTransition { .. } => Contract::TrajectoryTransition,
+            Self::SelfContainedTransition { .. } => Contract::SelfContainedTransition,
+        }
+    }
+}
+
 impl Runtime {
     /// Initialize the process with the selected shared library before loading any models.
     pub fn open(library: &Path) -> io::Result<Self> {
@@ -169,17 +228,22 @@ impl Runtime {
         &self,
         model: &Path,
         manifest: &Path,
-        entry: WalkEntry,
+        entry: EntryGate,
         joints: &[Joint<'_>; ACTIONS],
         inference_threads: NonZeroUsize,
     ) -> io::Result<LocomotionPolicy> {
-        let entry = entry.qualified()?;
-        let mut walk = self.load_policy(model, manifest, joints, inference_threads, None)?;
-        walk.walk_entry = Some(entry);
-        Ok(walk)
+        self.load_policy(
+            model,
+            manifest,
+            joints,
+            inference_threads,
+            PolicyKind::Velocity {
+                entry: Some(&entry),
+            },
+        )
     }
 
-    /// Verify and warm a posture actor and its bound direction and reference.
+    /// Verify and warm a trajectory-guided posture transition and its bound reference.
     pub fn load_transition(
         &self,
         model: &Path,
@@ -188,7 +252,35 @@ impl Runtime {
         joints: &[Joint<'_>; ACTIONS],
         inference_threads: NonZeroUsize,
     ) -> io::Result<LocomotionPolicy> {
-        self.load_policy(model, manifest, joints, inference_threads, Some(source))
+        self.load_policy(
+            model,
+            manifest,
+            joints,
+            inference_threads,
+            PolicyKind::TrajectoryTransition { source },
+        )
+    }
+
+    /// Verify and warm a self-contained zero-command posture transition (no external trajectory reference).
+    pub fn load_self_contained_transition(
+        &self,
+        model: &Path,
+        manifest: &Path,
+        source: SelfContainedTransition,
+        entry: EntryGate,
+        joints: &[Joint<'_>; ACTIONS],
+        inference_threads: NonZeroUsize,
+    ) -> io::Result<LocomotionPolicy> {
+        self.load_policy(
+            model,
+            manifest,
+            joints,
+            inference_threads,
+            PolicyKind::SelfContainedTransition {
+                source: Some(source),
+                entry: Some(&entry),
+            },
+        )
     }
 
     fn load_policy(
@@ -197,7 +289,7 @@ impl Runtime {
         manifest: &Path,
         joints: &[Joint<'_>; ACTIONS],
         inference_threads: NonZeroUsize,
-        source: Option<TransitionSource<'_>>,
+        kind: PolicyKind<'_>,
     ) -> io::Result<LocomotionPolicy> {
         let manifest: Manifest = serde_json::from_slice(&fs::read(manifest)?)?;
         let (policy, _) = prepare(
@@ -206,15 +298,12 @@ impl Runtime {
             Some(&manifest),
             joints,
             inference_threads,
-            source,
+            kind,
         )?;
         Ok(policy)
     }
 
-    /// Generate a Walk manifest after qualifying and warming the actual model.
-    ///
-    /// Pass the calibrated joint mapping in body order. The model author
-    /// supplies an explicit version and selects this crate's Walk contract.
+    /// Generate a velocity manifest after qualifying and warming the actual model.
     pub fn export_manifest(
         &self,
         model: &Path,
@@ -222,11 +311,18 @@ impl Runtime {
         joints: &[Joint<'_>; ACTIONS],
         inference_threads: NonZeroUsize,
     ) -> io::Result<Vec<u8>> {
-        let (_, manifest) = prepare(model, model_version, None, joints, inference_threads, None)?;
+        let (_, manifest) = prepare(
+            model,
+            model_version,
+            None,
+            joints,
+            inference_threads,
+            PolicyKind::Velocity { entry: None },
+        )?;
         serde_json::to_vec_pretty(&manifest).map_err(Into::into)
     }
 
-    /// Export a manifest using the same qualification as transition startup.
+    /// Export a manifest using the same qualification as trajectory transition startup.
     pub fn export_transition_manifest(
         &self,
         model: &Path,
@@ -241,10 +337,59 @@ impl Runtime {
             None,
             joints,
             inference_threads,
-            Some(source),
+            PolicyKind::TrajectoryTransition { source },
         )?;
         serde_json::to_vec_pretty(&manifest).map_err(Into::into)
     }
+
+    /// Export a manifest for a self-contained zero-command posture transition.
+    pub fn export_self_contained_transition_manifest(
+        &self,
+        model: &Path,
+        model_version: &str,
+        joints: &[Joint<'_>; ACTIONS],
+        inference_threads: NonZeroUsize,
+    ) -> io::Result<Vec<u8>> {
+        let (_, manifest) = prepare(
+            model,
+            model_version,
+            None,
+            joints,
+            inference_threads,
+            PolicyKind::SelfContainedTransition {
+                source: None,
+                entry: None,
+            },
+        )?;
+        serde_json::to_vec_pretty(&manifest).map_err(Into::into)
+    }
+}
+
+fn model_default_gravity(metadata: &onnx::Metadata) -> io::Result<Option<[f64; 3]>> {
+    let Some(raw) = metadata.optional_str("default_root_quat")? else {
+        return Ok(None);
+    };
+    let parts: Vec<f64> = raw
+        .split(',')
+        .map(|s| s.trim().parse::<f64>())
+        .collect::<Result<_, _>>()
+        .map_err(|_| invalid("invalid ONNX default_root_quat metadata"))?;
+    let [w, x, y, z]: [f64; 4] = parts
+        .try_into()
+        .map_err(|_| invalid("ONNX default_root_quat must contain 4 numbers [w,x,y,z]"))?;
+    let norm = (w * w + x * x + y * y + z * z).sqrt();
+    if !norm.is_finite() || norm <= 1e-6 {
+        return Err(invalid(
+            "ONNX default_root_quat must be finite and non-zero",
+        ));
+    }
+    let (w, x, y, z) = (w / norm, x / norm, y / norm, z / norm);
+    // Rotate world gravity [0, 0, -1] into the body frame via q^-1.
+    Ok(Some([
+        2.0 * (w * y - x * z),
+        -2.0 * (y * z + w * x),
+        2.0 * (x * x + y * y) - 1.0,
+    ]))
 }
 
 fn prepare(
@@ -253,15 +398,11 @@ fn prepare(
     expected: Option<&Manifest>,
     joints: &[Joint<'_>; ACTIONS],
     inference_threads: NonZeroUsize,
-    source: Option<TransitionSource<'_>>,
+    kind: PolicyKind<'_>,
 ) -> io::Result<(LocomotionPolicy, Manifest)> {
     let model = fs::read(model)?;
     let digest = format!("{:x}", Sha256::digest(&model));
-    let contract = if source.is_some() {
-        Contract::Transition
-    } else {
-        Contract::Velocity
-    };
+    let contract = kind.contract();
     if let Some(manifest) = expected {
         if manifest.sha256 != digest {
             return Err(invalid("Walk model SHA-256 differs from its manifest"));
@@ -269,32 +410,55 @@ fn prepare(
         manifest.validate(contract)?;
     }
     let metadata = onnx::qualify(&model, contract.semantics())?;
-    let transition = source
-        .map(|source| transition::Material::load(&metadata, source))
-        .transpose()?;
-    let (engine, axes, manifest) = Engine::load(
-        &model,
+    let (trajectory, self_contained, entry_spec) = match kind {
+        PolicyKind::Velocity { entry } => (None, None, entry),
+        PolicyKind::TrajectoryTransition { source } => (
+            Some(transition::Material::load(&metadata, source)?),
+            None,
+            None,
+        ),
+        PolicyKind::SelfContainedTransition { source, entry } => {
+            let model_gravity = model_default_gravity(&metadata)?;
+            let motion = source
+                .map(|src| transition::Motion::self_contained(src, model_gravity))
+                .transpose()?;
+            (None, motion, entry)
+        }
+    };
+    let (engine, axes, manifest, entry_gate) = Engine::load(
+        engine::QualifiedModel {
+            bytes: &model,
+            digest,
+            metadata: &metadata,
+            contract,
+        },
         model_version,
-        digest,
         expected,
         joints,
         inference_threads,
-        transition.as_ref(),
+        trajectory.as_ref(),
+        entry_spec,
     )?;
-    let is_transition = transition.is_some();
+    let reset = ActionHistoryReset::parse(&manifest.reset)?;
+    let motion = match (trajectory, self_contained) {
+        (Some(material), None) => Some(Arc::new(transition::Motion::Trajectory(material.motion))),
+        (None, Some(motion)) => Some(Arc::new(motion)),
+        (None, None) => None,
+        (Some(_), Some(_)) => unreachable!(),
+    };
     Ok((
         LocomotionPolicy {
             digest: manifest.sha256.clone(),
             axes: Arc::new(axes),
-            motion: transition.map(|material| Arc::new(material.motion)),
-            walk_entry: None,
+            motion,
+            entry: entry_gate.map(Arc::new),
+            reset,
             terminal: None,
             completion: None,
-            delay_actor_body_one_tick: false,
-            delay_joint_velocity_one_tick: is_transition,
+            delay_actor_body_one_tick: manifest.delay_actor_body_one_tick,
+            delay_joint_velocity_one_tick: manifest.delay_joint_velocity_one_tick,
             imu_median_filter: false,
             reject_out_of_bounds_action: false,
-            startup: None,
             home_ramp: None,
             min_home_gravity_alignment: None,
             engine: Arc::new(Mutex::new(engine)),
@@ -310,8 +474,9 @@ impl Manifest {
         input: TensorSpec,
         output: TensorSpec,
         metadata: &ModelMetadata<'_>,
+        onnx_metadata: &onnx::Metadata,
         contract: Contract,
-    ) -> io::Result<Self> {
+    ) -> io::Result<(Self, [Option<bool>; 2])> {
         let malformed = |key| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -327,22 +492,30 @@ impl Manifest {
                 .try_into()
                 .map_err(|_| malformed(key))
         };
-        Ok(Self {
-            contract: contract.name().into(),
-            model_version: model_version.into(),
-            sha256,
-            input,
-            output,
-            observation_terms: observe("observation_names")?,
-            observation_units: contract.units().map(str::to_owned),
-            position_joints: joints("joint_pos_names")?,
-            velocity_joints: joints("joint_vel_names")?,
-            action_joints: joints("joint_names")?,
-            reset: contract.reset().into(),
-        })
+        let declared_body_delay = onnx_metadata.optional_bool("delay_actor_body_one_tick")?;
+        let declared_velocity_delay =
+            onnx_metadata.optional_bool("delay_joint_velocity_one_tick")?;
+        Ok((
+            Self {
+                contract: contract.name().into(),
+                model_version: model_version.into(),
+                sha256,
+                input,
+                output,
+                observation_terms: observe("observation_names")?,
+                observation_units: contract.units().map(str::to_owned),
+                position_joints: joints("joint_pos_names")?,
+                velocity_joints: joints("joint_vel_names")?,
+                action_joints: joints("joint_names")?,
+                reset: contract.reset().as_str().into(),
+                delay_actor_body_one_tick: declared_body_delay.unwrap_or(false),
+                delay_joint_velocity_one_tick: declared_velocity_delay.unwrap_or(false),
+            },
+            [declared_body_delay, declared_velocity_delay],
+        ))
     }
 
-    fn match_model(&self, inspected: &Self) -> io::Result<()> {
+    fn match_model(&self, inspected: &Self, declared_delays: [Option<bool>; 2]) -> io::Result<()> {
         if self.input != inspected.input || self.output != inspected.output {
             return Err(invalid(
                 "Walk ONNX tensor contract differs from its manifest",
@@ -357,6 +530,17 @@ impl Manifest {
                 "Walk ONNX semantic metadata differs from its manifest",
             ));
         }
+        if declared_delays[0].is_some_and(|declared| declared != self.delay_actor_body_one_tick) {
+            return Err(invalid(
+                "Walk ONNX delay_actor_body_one_tick metadata differs from its manifest",
+            ));
+        }
+        if declared_delays[1].is_some_and(|declared| declared != self.delay_joint_velocity_one_tick)
+        {
+            return Err(invalid(
+                "Walk ONNX delay_joint_velocity_one_tick metadata differs from its manifest",
+            ));
+        }
         Ok(())
     }
 
@@ -365,7 +549,7 @@ impl Manifest {
             || self.model_version.trim().is_empty()
             || self.observation_terms != TERMS
             || self.observation_units != contract.units()
-            || self.reset != contract.reset()
+            || ActionHistoryReset::parse(&self.reset)? != contract.reset()
             || !self.input.valid(OBSERVATIONS)
             || !self.output.valid(ACTIONS)
         {
@@ -441,9 +625,7 @@ impl Manifest {
                 offset: offset[action],
                 scale: scale[action],
                 bounds: bounds.get(joint.model_joint).copied(),
-                entry: None,
-                bipedal_home: None,
-                reset_target: None,
+                handoff_target: None,
             });
         }
         Ok(bound.try_into().unwrap_or_else(|_| unreachable!()))
@@ -482,50 +664,19 @@ impl TensorSpec {
     }
 }
 
-/// Initial velocity-mode posture admitted by the assembly. Joint targets come
-/// from the selected actor's HOME after its binding has been verified.
-#[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct WalkEntry {
-    pub projected_gravity: [f64; 3],
-    pub gravity_error_rad: f64,
-    pub joint_error_rad: f64,
-    pub angular_speed_rad_per_s: f64,
-}
-
-impl WalkEntry {
-    fn qualified(mut self) -> io::Result<Self> {
-        let norm_squared = squared_norm(self.projected_gravity);
-        if !((norm_squared - 1.0).abs() <= f64::EPSILON.sqrt()
-            && (0.0..std::f64::consts::PI).contains(&self.gravity_error_rad)
-            && self.gravity_error_rad > 0.0
-            && self.joint_error_rad.is_finite()
-            && self.joint_error_rad > 0.0
-            && self.angular_speed_rad_per_s > 0.0
-            && self.angular_speed_rad_per_s.powi(2).is_finite())
-        {
-            return Err(invalid("invalid Walk entry posture window"));
-        }
-        self.projected_gravity = self
-            .projected_gravity
-            .map(|axis| axis / norm_squared.sqrt());
-        Ok(self)
-    }
-}
-
 /// The loaded model and its fixed joint projection for one assembled mode.
 pub struct LocomotionPolicy {
     digest: String,
     axes: Arc<[Axis; ACTIONS]>,
     motion: Option<Arc<transition::Motion>>,
-    walk_entry: Option<WalkEntry>,
+    entry: Option<Arc<QualifiedEntryGate>>,
+    reset: ActionHistoryReset,
     terminal: Option<TerminalGoal>,
     completion: Option<Arc<completion::Completion>>,
     delay_actor_body_one_tick: bool,
     delay_joint_velocity_one_tick: bool,
     imu_median_filter: bool,
     reject_out_of_bounds_action: bool,
-    startup: Option<Arc<startup::StartupProfile>>,
     home_ramp: Option<HomeRamp>,
     min_home_gravity_alignment: Option<f64>,
     engine: Arc<Mutex<Engine>>,
@@ -572,17 +723,14 @@ impl TerminalGoal {
 }
 
 impl LocomotionPolicy {
-    /// Delay the actor's body input without delaying protection observations.
-    pub fn with_actor_body_delay(mut self, enabled: bool) -> Self {
-        self.delay_actor_body_one_tick = enabled;
-        self
+    /// Whether the actor's body inertial observation uses a one-tick delay.
+    pub fn delay_actor_body_one_tick(&self) -> bool {
+        self.delay_actor_body_one_tick
     }
 
-    /// Control whether joint velocities in the actor observation use 1-tick delay (`true`, legacy sim)
-    /// or current-tick measured velocities (`false`, real-hardware quadruped/bipedal policies).
-    pub fn with_joint_velocity_delay(mut self, enabled: bool) -> Self {
-        self.delay_joint_velocity_one_tick = enabled;
-        self
+    /// Whether the actor's joint velocity observation uses a one-tick delay.
+    pub fn delay_joint_velocity_one_tick(&self) -> bool {
+        self.delay_joint_velocity_one_tick
     }
 
     /// Enable the causal 3-sample median filter on IMU angular velocity and projected gravity.
@@ -597,34 +745,11 @@ impl LocomotionPolicy {
         self
     }
 
-    /// Bind a startup/prone/supine admission profile qualified at policy entry.
-    pub fn with_startup_profile(mut self, profile: startup::StartupProfile) -> io::Result<Self> {
-        if profile.start_rows.is_empty() {
-            return Err(invalid(
-                "startup profile requires at least one qualified reference row",
-            ));
-        }
-        for row in &profile.start_rows {
-            if !row.start_positions_rad.iter().all(|v| v.is_finite())
-                || row
-                    .reset_joint_targets_rad
-                    .is_some_and(|targets| !targets.iter().all(|v| v.is_finite()))
-            {
-                return Err(invalid("startup reference positions must be finite"));
-            }
-            let norm = squared_norm(row.reference_gravity).sqrt();
-            if !norm.is_finite() || norm <= 1e-6 {
-                return Err(invalid(
-                    "startup reference gravity must be finite and non-zero",
-                ));
-            }
-        }
-        self.startup = Some(Arc::new(profile));
-        Ok(self)
-    }
-
     pub fn bind_velocity_orientation(&mut self, minimum_alignment: f64) -> io::Result<()> {
-        if self.walk_entry.is_none() || !(-1.0..1.0).contains(&minimum_alignment) {
+        if self.motion.is_some()
+            || self.entry.as_ref().is_none_or(|e| e.pose_count() != 1)
+            || !(-1.0..1.0).contains(&minimum_alignment)
+        {
             return Err(invalid("Invalid velocity policy gravity alignment"));
         }
         self.min_home_gravity_alignment = Some(minimum_alignment);
@@ -683,21 +808,30 @@ impl LocomotionPolicy {
         duration: Duration,
         compensation: f64,
     ) -> io::Result<()> {
-        if self.completion.is_some() || !compensation.is_finite() || compensation < 0.0 {
+        if self.completion.is_some()
+            || !compensation.is_finite()
+            || compensation < 0.0
+            || receiver.entry.as_ref().is_some_and(|e| e.pose_count() != 1)
+        {
             return Err(invalid("invalid terminal compensation or conflicting hold"));
         }
         let slots = self.terminal_slots(period, capacity, duration)?.get();
+        let receiver_positions = receiver
+            .entry
+            .as_deref()
+            .map(QualifiedEntryGate::primary_positions);
         let mut axes = [(0.0, [0.0; 2]); ACTIONS];
-        for ((destination, source), target) in axes
+        for (index, ((destination, source), target)) in axes
             .iter_mut()
             .zip(self.axes.iter())
             .zip(receiver.axes.iter())
+            .enumerate()
         {
             let [source_low, source_high] = source.bounds.ok_or_else(missing)?;
             let [target_low, target_high] = target.bounds.ok_or_else(missing)?;
             let low = source_low.max(target_low);
             let high = source_high.min(target_high);
-            let home = target.entry.unwrap_or_else(|| f64::from(target.home));
+            let home = receiver_positions.map_or_else(|| f64::from(target.home), |pos| pos[index]);
             if source.body != target.body || !(low..=high).contains(&home) {
                 return Err(invalid(
                     "receiving entry pose differs from the shared axis bounds",
@@ -713,19 +847,19 @@ impl LocomotionPolicy {
         Ok(())
     }
 
-    /// Complete the transition once the endpoint has settled.
+    /// Complete any posture transition once the measured endpoint has settled.
     pub fn bind_endpoint_hold(&mut self, limits: SettlingLimits) -> io::Result<()> {
-        let motion = self
-            .motion
-            .as_ref()
-            .filter(|motion| !motion.is_reverse())
-            .ok_or_else(missing)?;
         if self.terminal.is_some() {
             return Err(invalid(
-                "Endpoint hold requires a Bipedal to Quadrupedal Transition",
+                "Endpoint hold conflicts with a fixed terminal blend",
             ));
         }
-        let limits = limits.qualify(motion.schedule.period, motion.tail)?;
+        let motion = self
+            .motion
+            .as_mut()
+            .and_then(Arc::get_mut)
+            .ok_or_else(|| invalid("Endpoint hold requires an unbound posture transition"))?;
+        let limits = motion.configure_endpoint_hold(limits)?;
         self.completion = Some(Arc::new(completion::Completion::EndpointHold(limits)));
         Ok(())
     }
@@ -736,23 +870,23 @@ impl LocomotionPolicy {
         receiver: &Self,
         duration: Duration,
         settling: SettlingLimits,
-        bipedal_joint_error_rad: f64,
+        handoff_joint_error_rad: f64,
     ) -> io::Result<()> {
         let motion = self
             .motion
             .as_ref()
-            .filter(|motion| motion.is_reverse())
+            .filter(|motion| motion.is_reverse_trajectory())
             .ok_or_else(missing)?;
-        let settling = settling.qualify(motion.schedule.period, motion.tail)?;
+        let settling = settling.qualify(motion.period(), Some(motion.tail()))?;
         if self.terminal.is_some()
             || receiver.home_ramp.is_some()
             || duration.is_zero()
-            || !bipedal_joint_error_rad.is_finite()
-            || bipedal_joint_error_rad <= 0.0
+            || !handoff_joint_error_rad.is_finite()
+            || handoff_joint_error_rad <= 0.0
             || duration.checked_add(settling.readiness_timeout).is_none()
         {
             return Err(invalid(
-                "Receiver handoff requires a Quadrupedal to Bipedal Transition and a distinct walking policy",
+                "Receiver handoff requires a qualified posture transition and a distinct velocity policy",
             ));
         }
         for (source, incoming) in self.axes.iter().zip(receiver.axes.iter()) {
@@ -765,7 +899,12 @@ impl LocomotionPolicy {
                 ));
             }
         }
-        let entry = receiver.walk_entry.ok_or_else(missing)?;
+        let entry = receiver
+            .entry
+            .as_ref()
+            .filter(|e| e.pose_count() == 1)
+            .map(Arc::clone)
+            .ok_or_else(missing)?;
         self.completion = Some(Arc::new(completion::Completion::ReceiverHandoff(
             completion::ReceivingPolicy {
                 config: completion::ReceiverConfig {
@@ -775,7 +914,7 @@ impl LocomotionPolicy {
                         .min_home_gravity_alignment
                         .ok_or_else(missing)?,
                     settling,
-                    bipedal_joint_error_rad,
+                    handoff_joint_error_rad,
                     blend: duration,
                     delay_actor_body_one_tick: receiver.delay_actor_body_one_tick,
                     delay_joint_velocity_one_tick: receiver.delay_joint_velocity_one_tick,
@@ -801,12 +940,12 @@ impl LocomotionPolicy {
             .filter(|slots| *slots <= capacity)
             .ok_or_else(|| invalid("terminal segment exceeds the configured grid"))?;
         if let Some(motion) = &self.motion
-            && (motion.schedule
-                != (TransitionSchedule {
+            && (motion.schedule()
+                != Some(TransitionSchedule {
                     period,
                     slots: capacity,
                 })
-                || duration > motion.tail)
+                || duration > motion.tail())
         {
             return Err(invalid(
                 "terminal segment exceeds the transition tail or differs from its grid",
@@ -820,14 +959,14 @@ impl LocomotionPolicy {
         Box::new(self.history(None))
     }
 
-    /// Initialize a transition from the physical target and encoder velocities
+    /// Initialize a policy from the physical target and encoder velocities
     /// of the last command actually sent during powered preparation.
     pub fn powered_state(
         &self,
         targets: &[f64],
         velocities: &[f64],
     ) -> io::Result<Box<dyn PolicyState>> {
-        if self.motion.is_none() {
+        if self.reset != ActionHistoryReset::EntryPosition {
             return Ok(self.new_state());
         }
         if targets.len() != ACTIONS
@@ -853,15 +992,17 @@ impl LocomotionPolicy {
     fn history(&self, entry: Option<EntryHistory>) -> History {
         History {
             entry,
+            entry_gate: self.entry.clone(),
             axes: Arc::clone(&self.axes),
             motion: self.motion.clone(),
+            reset: self.reset,
             previous: None,
             delay_actor_body_one_tick: self.delay_actor_body_one_tick,
             delay_joint_velocity_one_tick: self.delay_joint_velocity_one_tick,
             imu_filter: self.imu_median_filter.then(ImuMedian3::default),
             completion: self.completion.clone(),
             completion_state: completion::CompletionState::default(),
-            orientation: self.walk_entry.zip(self.min_home_gravity_alignment),
+            orientation: self.entry.clone().zip(self.min_home_gravity_alignment),
             home_ramp: self.home_ramp.map(|settings| HomeRampState {
                 settings,
                 from: None,
@@ -897,15 +1038,14 @@ impl ControlPolicy for LocomotionPolicy {
     }
 
     fn transition_schedule(&self) -> Option<TransitionSchedule> {
-        self.motion.as_ref().map(|motion| motion.schedule)
+        self.motion.as_ref().and_then(|motion| motion.schedule())
     }
 
     fn support_tail_slots(&self) -> Option<std::num::NonZeroU32> {
         if self.completion.is_some() {
             let motion = self.motion.as_ref()?;
-            return NonZeroU32::new(
-                u32::try_from(motion.tail.as_nanos() / motion.schedule.period.as_nanos()).ok()?,
-            );
+            let period = motion.period().as_nanos();
+            return NonZeroU32::new(u32::try_from(motion.tail().as_nanos() / period).ok()?);
         }
         self.terminal
             .as_ref()
@@ -921,88 +1061,18 @@ impl ControlPolicy for LocomotionPolicy {
     }
 
     fn powered_entry(&self) -> Option<Vec<onboard_robot_control_sdk::PoweredEntryAxis>> {
-        let tolerance_rad = if let Some(motion) = &self.motion {
-            motion.entry_joint_error_rad
-        } else {
-            self.walk_entry?.joint_error_rad
-        };
-        self.axes
-            .iter()
-            .map(|axis| {
-                let bounds = axis.bounds?;
-                let hold_target_rad = axis.reset_target.unwrap_or(f64::from(axis.home));
-                if !hold_target_rad.is_finite()
-                    || !(bounds[0]..=bounds[1]).contains(&hold_target_rad)
-                {
-                    return None;
-                }
-                Some(onboard_robot_control_sdk::PoweredEntryAxis {
-                    joint: axis.body.clone(),
-                    position_rad: axis.entry.unwrap_or(f64::from(axis.home)),
-                    hold_target_rad,
-                    limits_rad: bounds,
-                    tolerance_rad,
-                })
-            })
-            .collect()
+        self.entry.as_deref()?.powered_entry(&self.axes)
     }
 
     fn qualify_entry(&self, feedback: &dyn JointFeedback, body: BodyObservation) -> io::Result<()> {
-        if let Some(profile) = self.startup.as_deref() {
-            if feedback.joint_count() != ACTIONS {
-                return Err(missing());
-            }
-            let mut measured = [0.0; ACTIONS];
-            let mut limits = [[0.0; 2]; ACTIONS];
-            for (index, axis) in self.axes.iter().enumerate() {
-                let sample = feedback.sample(index).ok_or_else(missing)?;
-                if sample.joint != axis.body {
-                    return Err(invalid(
-                        "startup entry joints differ from the bound joint layout",
-                    ));
-                }
-                measured[index] = sample.position_rad;
-                limits[index] = axis.bounds.ok_or_else(missing)?;
-            }
-            let report = startup::evaluate_startup_entry(
-                profile,
-                &measured,
-                None,
-                body.projected_gravity,
-                &limits,
-            )?;
-            if !report.entry_ready() {
-                return Err(invalid(
-                    "startup entry pose or orientation is outside the qualified window",
-                ));
-            }
-            return Ok(());
-        }
-        if let Some(motion) = &self.motion {
-            return qualify_transition_entry(motion, &self.axes, feedback, body);
-        }
-        let entry = self.walk_entry.ok_or_else(missing)?;
-        let gravity = body.projected_gravity;
-        let length = squared_norm(gravity).sqrt();
-        let alignment = gravity
-            .into_iter()
-            .zip(entry.projected_gravity)
-            .map(|(actual, target)| actual * target)
-            .sum::<f64>();
-        let angular_speed_squared = squared_norm(body.angular_velocity_rad_per_s);
-        if !length.is_finite()
-            || length == 0.0
-            || alignment < length * entry.gravity_error_rad.cos()
-            || !angular_speed_squared.is_finite()
-            || angular_speed_squared > entry.angular_speed_rad_per_s.powi(2)
-        {
+        let gate = self.entry.as_deref().ok_or_else(missing)?;
+        let report = gate.qualify(&self.axes, feedback, body, None)?;
+        if !report.entry_ready() {
             return Err(invalid(
-                "Walk body feedback is outside the qualified entry window",
+                "policy entry pose or orientation is outside the qualified window",
             ));
         }
-        qualify_entry_joints(&self.axes, feedback, entry.joint_error_rad, |axis| {
-            Ok(f64::from(axis.home))
-        })
+        Ok(())
     }
 
     fn evaluate(
@@ -1158,7 +1228,7 @@ impl ControlPolicy for LocomotionPolicy {
                 let goal = shared_target(axis, incoming, action, self.reject_out_of_bounds_action)?;
                 *position = start + weight * (goal - start);
             }
-            if self.motion.is_some() {
+            if self.reset == ActionHistoryReset::EntryPosition {
                 raw[axis.action] = (*position - f64::from(axis.offset)) / f64::from(axis.scale);
             }
         }
@@ -1194,8 +1264,10 @@ fn median3(a: f64, b: f64, c: f64) -> f64 {
 
 struct History {
     entry: Option<EntryHistory>,
+    entry_gate: Option<Arc<QualifiedEntryGate>>,
     axes: Arc<[Axis; ACTIONS]>,
     motion: Option<Arc<transition::Motion>>,
+    reset: ActionHistoryReset,
     previous: Option<(u64, [f64; ACTIONS], [f64; POSITION])>,
     delay_actor_body_one_tick: bool,
     delay_joint_velocity_one_tick: bool,
@@ -1203,7 +1275,7 @@ struct History {
     home_ramp: Option<HomeRampState>,
     completion: Option<Arc<completion::Completion>>,
     completion_state: completion::CompletionState,
-    orientation: Option<(WalkEntry, f64)>,
+    orientation: Option<(Arc<QualifiedEntryGate>, f64)>,
 }
 
 fn snapshot_words(home_ramp: bool, completion: Option<&completion::Completion>) -> usize {
@@ -1251,6 +1323,7 @@ impl PolicyState for History {
             });
         let body = observation.body.ok_or_else(missing)?;
         let first = observation.sequence == 0;
+        let mut matched_pose = 0usize;
         let command = match (&self.motion, observation.reference) {
             (
                 None,
@@ -1263,7 +1336,14 @@ impl PolicyState for History {
             (Some(motion), PolicyReference::Transition { elapsed }) => {
                 let command = motion.command(elapsed);
                 if first {
-                    qualify_transition_entry(motion, &self.axes, observation.feedback, body)?;
+                    let gate = self.entry_gate.as_deref().ok_or_else(missing)?;
+                    let report = gate.qualify(&self.axes, observation.feedback, body, None)?;
+                    if !report.entry_ready() {
+                        return Err(invalid(
+                            "transition entry pose or orientation is outside the qualified window",
+                        ));
+                    }
+                    matched_pose = report.nearest_pose;
                 } else {
                     if !motion.angular_speed_within_tracking_limit(body) {
                         return Err(invalid(
@@ -1271,7 +1351,7 @@ impl PolicyState for History {
                         ));
                     }
                     if !self.completion_state.receiver_active()
-                        && !motion.qualifies(body, command[1], elapsed)
+                        && !motion.qualifies_tracking(body, command[1])
                     {
                         return Err(invalid(
                             "transition body feedback is outside the qualified window",
@@ -1296,6 +1376,17 @@ impl PolicyState for History {
         let mut entry_action = powered_entry
             .as_ref()
             .map_or([0.0; ACTIONS], |entry| entry.action);
+        let reset_targets = if first
+            && self.reset == ActionHistoryReset::EntryPosition
+            && powered_entry.is_none()
+            && self.completion.is_some()
+        {
+            self.entry_gate
+                .as_deref()
+                .and_then(|gate| gate.reset_targets(matched_pose))
+        } else {
+            None
+        };
         let mut initial = [0.0; ACTIONS];
         for (index, axis) in self.axes.iter().enumerate() {
             let sample = observation.feedback.sample(index).ok_or_else(missing)?;
@@ -1304,12 +1395,8 @@ impl PolicyState for History {
             if first && self.home_ramp.is_some() {
                 initial[index] = sample.position_rad;
             }
-            if first && self.motion.is_some() && powered_entry.is_none() {
-                let entry_target = if self.completion.is_some() {
-                    axis.reset_target.ok_or_else(missing)?
-                } else {
-                    sample.position_rad
-                };
+            if first && self.reset == ActionHistoryReset::EntryPosition && powered_entry.is_none() {
+                let entry_target = reset_targets.map_or(sample.position_rad, |t| t[index]);
                 entry_action[axis.action] =
                     (entry_target - f64::from(axis.offset)) / f64::from(axis.scale);
             }
@@ -1341,7 +1428,7 @@ impl PolicyState for History {
         });
         let action = match observation.previous_action {
             Some(action) => action.try_into().map_err(|_| missing())?,
-            None if self.motion.is_none() || first => &entry_action,
+            None if self.reset == ActionHistoryReset::ZeroAction || first => &entry_action,
             None => return Err(missing()),
         };
         snapshot[HISTORY..COMMAND].copy_from_slice(action);
@@ -1386,13 +1473,13 @@ impl PolicyState for History {
                 ramp_snapshot.copy_from_slice(start);
             }
         }
-        if let Some((entry, minimum_alignment)) = self.orientation {
+        if let Some((entry, minimum_alignment)) = &self.orientation {
             let minimum = if matches!(stage, MotionStage::HomeRamp { .. }) {
-                entry.gravity_error_rad.cos()
+                entry.gravity_error_rad().cos()
             } else {
-                minimum_alignment
+                *minimum_alignment
             };
-            if !gravity_aligned(body.projected_gravity, entry.projected_gravity, minimum) {
+            if !gravity_aligned(body.projected_gravity, entry.primary_gravity(), minimum) {
                 return Err(invalid(
                     "Velocity policy orientation guard stopped the action",
                 ));
@@ -1414,43 +1501,6 @@ pub(crate) fn gravity_aligned(actual: [f64; 3], target: [f64; 3], min_cos: f64) 
 
 fn squared_norm(vector: [f64; 3]) -> f64 {
     vector.into_iter().map(|value| value * value).sum()
-}
-
-fn qualify_transition_entry(
-    motion: &transition::Motion,
-    axes: &[Axis; ACTIONS],
-    feedback: &dyn JointFeedback,
-    body: BodyObservation,
-) -> io::Result<()> {
-    if !motion.qualifies(body, motion.command(Duration::ZERO)[1], Duration::ZERO) {
-        return Err(invalid(
-            "transition body feedback is outside the qualified entry window",
-        ));
-    }
-    qualify_entry_joints(axes, feedback, motion.entry_joint_error_rad, |axis| {
-        axis.entry.ok_or_else(missing)
-    })
-}
-
-fn qualify_entry_joints(
-    axes: &[Axis; ACTIONS],
-    feedback: &dyn JointFeedback,
-    tolerance: f64,
-    target: impl Fn(&Axis) -> io::Result<f64>,
-) -> io::Result<()> {
-    if feedback.joint_count() != ACTIONS {
-        return Err(missing());
-    }
-    for (index, axis) in axes.iter().enumerate() {
-        let sample = feedback.sample(index).ok_or_else(missing)?;
-        let error = (sample.position_rad - target(axis)?).abs();
-        if sample.joint != axis.body || !error.is_finite() || error > tolerance {
-            return Err(invalid(
-                "motion entry joints differ from the bound initial posture",
-            ));
-        }
-    }
-    Ok(())
 }
 
 fn invalid(reason: &'static str) -> io::Error {
@@ -1507,9 +1557,7 @@ mod tests {
             offset: 0.0,
             scale: 1.0,
             bounds,
-            entry: None,
-            bipedal_home: None,
-            reset_target: None,
+            handoff_target: None,
         }
     }
 
@@ -1592,9 +1640,7 @@ mod tests {
             offset: 0.0,
             scale: 1.0,
             bounds: Some([-1.0, 1.0]),
-            entry: None,
-            bipedal_home: None,
-            reset_target: None,
+            handoff_target: None,
         }));
         let now = Instant::now();
         let body = Some(BodyObservation {
@@ -1612,8 +1658,10 @@ mod tests {
         let run_two_ticks = |delay_vel: bool| -> [f64; OBSERVATIONS] {
             let mut history = History {
                 entry: None,
+                entry_gate: None,
                 axes: Arc::clone(&axes),
                 motion: None,
+                reset: super::ActionHistoryReset::ZeroAction,
                 previous: None,
                 delay_actor_body_one_tick: false,
                 delay_joint_velocity_one_tick: delay_vel,
@@ -1669,5 +1717,102 @@ mod tests {
         // Next normal sample restores clean state without corrupting gravity normalization.
         let next = [0.2, -0.1, 0.4, 0.05, -0.05, -0.99];
         assert_eq!(filter.apply(next), [0.2, -0.2, 0.3, 0.0, 0.0, -0.99]);
+    }
+
+    #[test]
+    fn manifest_requires_explicit_observation_delay_flags_and_matches_onnx_metadata() {
+        use super::{
+            ACTIONS, ActionHistoryReset, Contract, Manifest, OBSERVATIONS, RESET_ZERO_ACTION,
+            TERMS, TensorSpec,
+        };
+
+        let joints: [String; ACTIONS] = std::array::from_fn(|i| format!("j{i}"));
+        let base = Manifest {
+            contract: Contract::Velocity.name().into(),
+            model_version: "quadrupedal_walk".into(),
+            sha256: "a".repeat(64),
+            input: TensorSpec {
+                name: "obs".into(),
+                dtype: "float32".into(),
+                shape: [1, OBSERVATIONS],
+            },
+            output: TensorSpec {
+                name: "actions".into(),
+                dtype: "float32".into(),
+                shape: [1, ACTIONS],
+            },
+            observation_terms: TERMS.into(),
+            observation_units: Contract::Velocity.units().map(str::to_owned),
+            position_joints: joints.clone(),
+            velocity_joints: joints.clone(),
+            action_joints: joints,
+            reset: RESET_ZERO_ACTION.into(),
+            delay_actor_body_one_tick: true,
+            delay_joint_velocity_one_tick: true,
+        };
+        let mut raw = serde_json::to_value(&base).unwrap();
+        assert!(serde_json::from_value::<Manifest>(raw.clone()).is_ok());
+
+        for field in ["delay_actor_body_one_tick", "delay_joint_velocity_one_tick"] {
+            let mut missing = raw.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(serde_json::from_value::<Manifest>(missing).is_err());
+        }
+
+        // Absent ONNX delay metadata leaves manifest authoritative; present metadata must match.
+        let inspected = Manifest {
+            delay_actor_body_one_tick: false,
+            delay_joint_velocity_one_tick: false,
+            ..base.clone()
+        };
+        assert!(base.match_model(&inspected, [None, None]).is_ok());
+        assert!(
+            base.match_model(&inspected, [Some(true), Some(true)])
+                .is_ok()
+        );
+        assert!(base.match_model(&inspected, [Some(false), None]).is_err());
+        assert!(base.match_model(&inspected, [None, Some(false)]).is_err());
+        raw["delay_joint_velocity_one_tick"] = serde_json::json!(false);
+        let loaded: Manifest = serde_json::from_value(raw).unwrap();
+        assert!(!loaded.delay_joint_velocity_one_tick);
+
+        // ActionHistoryReset parses both supported strategies and rejects unknown values.
+        assert_eq!(
+            ActionHistoryReset::parse(RESET_ZERO_ACTION).unwrap(),
+            ActionHistoryReset::ZeroAction
+        );
+        assert_eq!(
+            ActionHistoryReset::parse(super::RESET_ENTRY_POSITION).unwrap(),
+            ActionHistoryReset::EntryPosition
+        );
+        assert!(ActionHistoryReset::parse("unknown_reset").is_err());
+
+        // Self-contained zero-command contract validates cleanly and computes gravity from default_root_quat.
+        let sc_manifest = Manifest {
+            contract: Contract::SelfContainedTransition.name().into(),
+            observation_units: Contract::SelfContainedTransition.units().map(str::to_owned),
+            reset: super::RESET_ENTRY_POSITION.into(),
+            ..base
+        };
+        assert!(
+            sc_manifest
+                .validate(Contract::SelfContainedTransition)
+                .is_ok()
+        );
+        assert!(
+            sc_manifest
+                .validate(Contract::TrajectoryTransition)
+                .is_err()
+        );
+
+        let meta = super::onnx::Metadata::from_entries(std::collections::BTreeMap::from([(
+            "default_root_quat".into(),
+            "0.9612616896629333,0.0,0.27563735842704773,0.0".into(),
+        )]));
+        let grav = super::model_default_gravity(&meta).unwrap().unwrap();
+        let expected_pitch = 32.0_f64.to_radians();
+        assert!((grav[0] - expected_pitch.sin()).abs() < 1e-6);
+        assert!(grav[1].abs() < 1e-6);
+        assert!((grav[2] + expected_pitch.cos()).abs() < 1e-6);
     }
 }

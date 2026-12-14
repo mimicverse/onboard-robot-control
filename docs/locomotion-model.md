@@ -20,23 +20,25 @@ The CPU loader hashes the bytes it will run, checks the tensor and semantic meta
 
 | Manifest field | Required value |
 | --- | --- |
-| `contract` | `onboard-walk-78x23-v1` |
+| `contract` | `onboard-walk-78x23-v1` (velocity) or `onboard-transition-78x23-v1` (trajectory-guided or self-contained zero-command posture transition) |
 | `model_version` | Nonempty artifact revision |
 | `sha256` | Lowercase SHA-256 of the selected ONNX file |
 | `input` and `output` | Objects with actual ONNX `name`, `dtype` of `float32` and `shape` of `[1,78]` and `[1,23]`, respectively |
 | `observation_terms` | `base_ang_vel,projected_gravity,joint_pos,joint_vel,actions,command` |
-| `observation_units` | `["rad/s","unit","rad","rad/s","unit","m/s,m/s,rad/s"]` |
+| `observation_units` | `["rad/s","unit","rad","rad/s","unit","<cmd>"]` where `<cmd>` is `"m/s,m/s,rad/s"` (velocity), `"unit,rad,m"` (trajectory transition), or `"unit,unit,unit"` (self-contained zero-command transition) |
 | `position_joints`, `velocity_joints`, `action_joints` | Three ordered arrays of the same 23 unique model joint names |
-| `reset` | `zero_action_current_velocity_then_previous` |
+| `reset` | `zero_action_current_velocity_then_previous` (velocity) or `entry_position_current_velocity_then_previous_target` (posture transition) |
+| `delay_actor_body_one_tick` | Boolean selecting whether actor body inertial inputs use the previous tick's sample |
+| `delay_joint_velocity_one_tick` | Boolean selecting whether actor joint velocity inputs use the previous tick's sample |
 
 ### Observation and action order
 
-Use the manifest’s comma-delimited order for `observation_names`, `joint_pos_names`, `joint_vel_names` and `joint_names`. The actor uses a forward-left-up body frame and applies its trained observation normalization. Declare `command_semantics=forward_m_per_s,lateral_m_per_s,yaw_rad_per_s` exactly once in the model. The loader checks the same bytes it hashes.
+Use the manifest’s comma-delimited order for `observation_names`, `joint_pos_names`, `joint_vel_names` and `joint_names`. The actor uses a forward-left-up body frame and applies its trained observation normalization. Declare `command_semantics` exactly once in the model (`forward_m_per_s,lateral_m_per_s,yaw_rad_per_s` for velocity policies, `phase,target_pitch_rad,target_height_m` for trajectory transitions, or `zero_command` for self-contained posture transitions). The loader checks the same bytes it hashes.
 
 Supply finite `default_joint_pos` and `action_offset` vectors and a nonzero finite `action_scale` in action order. A scalar scale applies to all joints. For each observation:
 
 1. Subtract HOME from the measured positions in model position order. For the first sample use current measured velocity and zero raw actions (or the entry pose action for transitions).
-2. On subsequent samples use the last confirmed raw actions. By default each sample uses the current measured joint velocity and body inertial reading; when `delay_joint_velocity_one_tick` or `delay_actor_body_one_tick` is enabled on the policy, the actor receives the previous tick's measured joint velocity or body inertial reading respectively while protection checks continue using live feedback. A discontinuity invalidates the candidate.
+2. On subsequent samples use the last confirmed raw actions. The policy's `manifest.json` is the single source of truth for `delay_actor_body_one_tick` and `delay_joint_velocity_one_tick` (and if the ONNX also embeds those boolean metadata keys, the loader verifies they match). When enabled, the actor receives the previous tick's measured body inertial reading or joint velocity respectively while protection checks continue using live feedback. A discontinuity invalidates the candidate.
 3. Convert each raw output to a target with `raw * action_scale + action_offset`. Apply any named `position_target_limits_rad` and return the targets in body order. Core enforces the physical limits, deadline and grant separately.
 
 ### Bind the policy to a body
@@ -103,9 +105,11 @@ contract. Provide the model revision and a JSON array of `model_joint` and
 `body_joint` pairs in the target profile's body order. Use the approved
 native ONNX Runtime library for the machine running the command.
 
-Set `ENTRY` to the approved initial posture window JSON. It binds
-`projected_gravity`, `gravity_error_rad`, `joint_error_rad` and
-`angular_speed_rad_per_s`. The qualified model's HOME supplies the joint centre.
+Set `ENTRY` to the approved `EntryGate` JSON. It binds `poses` (each carrying
+`projected_gravity` plus optional `joint_positions_rad` and
+`reset_joint_targets_rad`, defaulting to the qualified model's HOME),
+`max_joint_error_rad`, `gravity_error_rad`, and optional `joint_rmse_rad`,
+`angular_speed_rad_per_s`, and `first_pose_only`.
 
 ```sh
 export ONBOARD_SDK_DIR=/absolute/path/to/release-sdks

@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use super::{
-    ACTIONS, Axis, COMMAND, HISTORY, OBSERVATIONS, POSITION, VELOCITY, WalkEntry, engine::Engine,
-    invalid, missing, squared_norm, transition::Motion,
+    ACTIONS, Axis, COMMAND, HISTORY, OBSERVATIONS, POSITION, VELOCITY, engine::Engine,
+    entry::QualifiedEntryGate, invalid, missing, squared_norm, transition::Motion,
 };
 use onboard_robot_control_sdk::{BodyObservation, MotionStage, PolicyObservation};
 use serde::{Deserialize, Serialize};
@@ -23,19 +23,38 @@ pub struct SettlingLimits {
     pub stable_sample_gap: Duration,
     pub gravity_error_rad: f64,
     pub angular_speed_rad_per_s: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_joint_error_rad: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joint_rmse_rad: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_joint_speed_rad_per_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_gravity_error_rad: Option<f64>,
 }
 
 impl SettlingLimits {
-    pub(super) fn qualify(self, period: Duration, tail: Duration) -> io::Result<Self> {
+    pub(super) fn qualify(
+        self,
+        period: Duration,
+        max_stable_for: Option<Duration>,
+    ) -> io::Result<Self> {
+        let positive_opt = |value: Option<f64>| value.is_none_or(|v| v.is_finite() && v > 0.0);
         if self.stable_for.is_zero()
-            || self.stable_for > tail
+            || max_stable_for.is_some_and(|tail| self.stable_for > tail)
             || self.readiness_timeout.is_zero()
             || self.stable_sample_gap < period
             || self.max_sample_gap < self.stable_sample_gap
             || !(0.0..std::f64::consts::PI).contains(&self.gravity_error_rad)
             || self.gravity_error_rad == 0.0
+            || self.hold_gravity_error_rad.is_some_and(|v| {
+                !v.is_finite() || v < self.gravity_error_rad || v >= std::f64::consts::PI
+            })
             || self.angular_speed_rad_per_s <= 0.0
             || !self.angular_speed_rad_per_s.powi(2).is_finite()
+            || !positive_opt(self.max_joint_error_rad)
+            || !positive_opt(self.joint_rmse_rad)
+            || !positive_opt(self.max_joint_speed_rad_per_s)
         {
             return Err(invalid("Invalid transition settling limits"));
         }
@@ -50,10 +69,10 @@ pub(super) enum Completion {
 
 pub(super) struct ReceiverConfig {
     pub axes: Arc<[Axis; ACTIONS]>,
-    pub entry: WalkEntry,
+    pub entry: Arc<QualifiedEntryGate>,
     pub min_gravity_alignment: f64,
     pub settling: SettlingLimits,
-    pub bipedal_joint_error_rad: f64,
+    pub handoff_joint_error_rad: f64,
     pub blend: Duration,
     pub delay_actor_body_one_tick: bool,
     pub delay_joint_velocity_one_tick: bool,
@@ -132,18 +151,70 @@ impl CompletionState {
             return self.prepare_receiver(&receiver.config, motion, &frame, body, step, incoming);
         }
         if matches!(self.phase, Phase::HoldingEndpoint) {
+            let hold_limit = limits
+                .hold_gravity_error_rad
+                .unwrap_or(limits.gravity_error_rad);
+            if !aligned(body, motion.endpoint_gravity(), hold_limit.cos()) {
+                return Err(invalid(
+                    "Endpoint hold orientation guard stopped the action",
+                ));
+            }
             return Ok(MotionStage::HoldingEndpoint);
         }
 
-        let end = motion.schedule.period * motion.schedule.slots.get();
-        let [_, pitch, _] = motion.command(end);
-        let (sin, cos) = f64::from(pitch).sin_cos();
-        let at_endpoint = frame.elapsed >= motion.endpoint;
-        let upright = aligned(body, [sin, 0.0, -cos], limits.gravity_error_rad.cos());
-        let measured_support = at_endpoint
+        let end = motion.settle_after();
+        let target_gravity = motion.endpoint_gravity();
+        let at_endpoint = frame.elapsed >= motion.endpoint_time();
+        let upright = aligned(body, target_gravity, limits.gravity_error_rad.cos());
+        let mut measured_support = at_endpoint
             && upright
             && squared_norm(body.angular_velocity_rad_per_s)
                 < limits.angular_speed_rad_per_s.powi(2);
+        if measured_support
+            && (limits.max_joint_error_rad.is_some()
+                || limits.joint_rmse_rad.is_some()
+                || limits.max_joint_speed_rad_per_s.is_some())
+        {
+            let reverse = motion.is_reverse_trajectory();
+            let mut sq_sum = 0.0f64;
+            for (index, axis) in frame.axes.iter().enumerate() {
+                let Some(sample) = frame.observation.feedback.sample(index) else {
+                    measured_support = false;
+                    break;
+                };
+                if sample.joint != axis.body {
+                    return Err(invalid("Settling joint feedback differs from bound layout"));
+                }
+                let Some(target) = (if reverse {
+                    axis.handoff_target
+                } else {
+                    Some(f64::from(axis.home))
+                }) else {
+                    return Err(missing());
+                };
+                let err = (sample.position_rad - target).abs();
+                let vel = frame.velocities[axis.velocity].abs();
+                if !err.is_finite()
+                    || !vel.is_finite()
+                    || limits
+                        .max_joint_error_rad
+                        .is_some_and(|max_err| err > max_err)
+                    || limits
+                        .max_joint_speed_rad_per_s
+                        .is_some_and(|max_vel| vel > max_vel)
+                {
+                    measured_support = false;
+                    break;
+                }
+                sq_sum += err * err;
+            }
+            if measured_support
+                && let Some(max_rmse) = limits.joint_rmse_rad
+                && (sq_sum / ACTIONS as f64).sqrt() > max_rmse
+            {
+                measured_support = false;
+            }
+        }
         let cutoff = end
             .checked_add(limits.readiness_timeout)
             .ok_or_else(missing)?;
@@ -163,16 +234,17 @@ impl CompletionState {
                 }
             }
             Completion::ReceiverHandoff(receiver) => {
+                let onset_deadline = motion.onset_deadline().ok_or_else(missing)?;
                 let upright = measured_support
                     && frame.axes.iter().enumerate().all(|(index, axis)| {
                         frame
                             .observation
                             .feedback
                             .sample(index)
-                            .zip(axis.bipedal_home)
+                            .zip(axis.handoff_target)
                             .is_some_and(|(sample, target)| {
                                 (sample.position_rad - target).abs()
-                                    < receiver.config.bipedal_joint_error_rad
+                                    < receiver.config.handoff_joint_error_rad
                             })
                     });
                 if self.advance_receiver_settling(
@@ -180,7 +252,7 @@ impl CompletionState {
                     frame.elapsed,
                     end,
                     cutoff,
-                    motion.onset_deadline,
+                    onset_deadline,
                     limits,
                 )? {
                     self.phase = Phase::Blending {
@@ -221,7 +293,7 @@ impl CompletionState {
         }
         if !aligned(
             body,
-            receiver.entry.projected_gravity,
+            receiver.entry.primary_gravity(),
             receiver.min_gravity_alignment,
         ) {
             return Err(invalid("Receiver orientation guard stopped the handoff"));
@@ -239,8 +311,8 @@ impl CompletionState {
             Phase::Blending { started, tracked } => {
                 if !aligned(
                     body,
-                    receiver.entry.projected_gravity,
-                    receiver.entry.gravity_error_rad.cos(),
+                    receiver.entry.primary_gravity(),
+                    receiver.entry.gravity_error_rad().cos(),
                 ) {
                     return Err(invalid("Receiver orientation guard stopped the handoff"));
                 }
@@ -250,7 +322,8 @@ impl CompletionState {
                         .feedback
                         .sample(index)
                         .is_some_and(|sample| {
-                            (sample.position_rad - target).abs() <= receiver.entry.joint_error_rad
+                            (sample.position_rad - target).abs()
+                                <= receiver.entry.max_joint_error_rad()
                         })
                 });
                 let elapsed = body.last_observed.duration_since(*started);
@@ -392,6 +465,10 @@ mod tests {
             stable_sample_gap: period * 2,
             gravity_error_rad: 0.1,
             angular_speed_rad_per_s: 0.2,
+            max_joint_error_rad: None,
+            joint_rmse_rad: None,
+            max_joint_speed_rad_per_s: None,
+            hold_gravity_error_rad: None,
         };
         assert_eq!(
             state.feedback_step(start, Duration::ZERO, limits).unwrap(),
@@ -444,9 +521,7 @@ mod tests {
             offset: 0.0,
             scale: 1.0,
             bounds: Some([-1.0, 1.0]),
-            entry: None,
-            bipedal_home: Some(0.0),
-            reset_target: Some(0.0),
+            handoff_target: Some(0.0),
         }));
         let period = Duration::from_millis(20);
         let limits = SettlingLimits {
@@ -456,18 +531,27 @@ mod tests {
             stable_sample_gap: period * 2,
             gravity_error_rad: 0.1,
             angular_speed_rad_per_s: 0.4,
+            max_joint_error_rad: None,
+            joint_rmse_rad: None,
+            max_joint_speed_rad_per_s: None,
+            hold_gravity_error_rad: None,
         };
         let receiver = ReceiverConfig {
             axes: Arc::clone(&axes),
-            entry: WalkEntry {
-                projected_gravity: [0.0, 0.0, -1.0],
-                gravity_error_rad: 0.25,
-                joint_error_rad: 0.12,
-                angular_speed_rad_per_s: 0.4,
-            },
+            entry: Arc::new(
+                QualifiedEntryGate::from_single(
+                    [0.0, 0.0, -1.0],
+                    [0.0; ACTIONS],
+                    None,
+                    0.12,
+                    0.25,
+                    Some(0.4),
+                )
+                .unwrap(),
+            ),
             min_gravity_alignment: 0.75_f64.cos(),
             settling: limits,
-            bipedal_joint_error_rad: 0.12,
+            handoff_joint_error_rad: 0.12,
             blend: period * 2,
             delay_actor_body_one_tick: false,
             delay_joint_velocity_one_tick: false,
@@ -567,6 +651,10 @@ mod tests {
             stable_sample_gap: Duration::from_millis(40),
             gravity_error_rad: 0.087_266_462_599_716_47,
             angular_speed_rad_per_s: 0.6,
+            max_joint_error_rad: None,
+            joint_rmse_rad: None,
+            max_joint_speed_rad_per_s: None,
+            hold_gravity_error_rad: None,
         };
         let end = Duration::from_millis(4500);
         let cutoff = end + limits.readiness_timeout;
@@ -721,18 +809,21 @@ mod tests {
             offset: 0.0,
             scale: 1.0,
             bounds: Some([-1.0, 1.0]),
-            entry: None,
-            bipedal_home: Some(0.0),
-            reset_target: Some(0.0),
+            handoff_target: Some(0.0),
         }));
         let receiver = ReceiverConfig {
             axes: Arc::clone(&axes),
-            entry: WalkEntry {
-                projected_gravity: [0.0, 0.0, -1.0],
-                gravity_error_rad: 0.5,
-                joint_error_rad: 0.5,
-                angular_speed_rad_per_s: 0.4,
-            },
+            entry: Arc::new(
+                QualifiedEntryGate::from_single(
+                    [0.0, 0.0, -1.0],
+                    [0.0; ACTIONS],
+                    None,
+                    0.5,
+                    0.5,
+                    Some(0.4),
+                )
+                .unwrap(),
+            ),
             min_gravity_alignment: 0.5,
             blend,
             settling: SettlingLimits {
@@ -742,8 +833,12 @@ mod tests {
                 stable_sample_gap: Duration::from_millis(40),
                 gravity_error_rad: 0.2,
                 angular_speed_rad_per_s: 0.6,
+                max_joint_error_rad: None,
+                joint_rmse_rad: None,
+                max_joint_speed_rad_per_s: None,
+                hold_gravity_error_rad: None,
             },
-            bipedal_joint_error_rad: 0.35,
+            handoff_joint_error_rad: 0.35,
             delay_actor_body_one_tick: false,
             delay_joint_velocity_one_tick: false,
         };
@@ -797,6 +892,235 @@ mod tests {
         assert!(
             res.is_err(),
             "overdue blending tick (elapsed > blend + readiness_timeout) must fail closed even when tracked >= blend"
+        );
+    }
+
+    #[test]
+    fn self_contained_endpoint_hold_enforces_optional_joint_and_speed_gates() {
+        use crate::transition::SelfContainedTransition;
+        use onboard_robot_control_sdk::{JointFeedback, PolicyReference, Sample};
+
+        struct ConstFeedback {
+            pos: f64,
+            at: Instant,
+        }
+        impl JointFeedback for ConstFeedback {
+            fn joint_count(&self) -> usize {
+                ACTIONS
+            }
+            fn sample(&self, index: usize) -> Option<Sample<'_>> {
+                static NAMES: std::sync::LazyLock<[String; ACTIONS]> =
+                    std::sync::LazyLock::new(|| std::array::from_fn(|i| format!("j{i}")));
+                Some(Sample {
+                    joint: &NAMES[index],
+                    position_rad: self.pos,
+                    velocity_rad_per_s: Some(0.0),
+                    first_observed: self.at,
+                    last_observed: self.at,
+                })
+            }
+        }
+
+        let period = Duration::from_millis(20);
+        let pitch = 32.0_f64.to_radians();
+        let target_g = [pitch.sin(), 0.0, -pitch.cos()];
+        let mut motion = Motion::self_contained(
+            SelfContainedTransition {
+                period,
+                tracking_angular_speed_rad_per_s: 8.0,
+                target_projected_gravity: Some(target_g),
+            },
+            Some(target_g),
+        )
+        .unwrap();
+        // Non-multiple readiness_timeout or stable_for must fail closed on self-contained transitions.
+        assert!(
+            motion
+                .configure_endpoint_hold(SettlingLimits {
+                    stable_for: Duration::from_millis(30),
+                    readiness_timeout: Duration::from_millis(35),
+                    max_sample_gap: period * 5,
+                    stable_sample_gap: period * 2,
+                    gravity_error_rad: 5.0_f64.to_radians(),
+                    angular_speed_rad_per_s: 0.15,
+                    max_joint_error_rad: None,
+                    joint_rmse_rad: None,
+                    max_joint_speed_rad_per_s: None,
+                    hold_gravity_error_rad: None,
+                })
+                .is_err()
+        );
+        let limits = motion
+            .configure_endpoint_hold(SettlingLimits {
+                stable_for: period * 3,
+                readiness_timeout: period * 10,
+                max_sample_gap: period * 5,
+                stable_sample_gap: period * 2,
+                gravity_error_rad: 5.0_f64.to_radians(),
+                angular_speed_rad_per_s: 0.15,
+                max_joint_error_rad: Some(0.35),
+                joint_rmse_rad: Some(0.18),
+                max_joint_speed_rad_per_s: Some(0.30),
+                hold_gravity_error_rad: Some(0.35),
+            })
+            .unwrap();
+        assert_eq!(motion.schedule().unwrap().slots.get(), 10);
+        assert_eq!(motion.tail(), period * 3);
+
+        let axes: Arc<[Axis; ACTIONS]> = Arc::new(std::array::from_fn(|i| Axis {
+            body: format!("j{i}"),
+            position: i,
+            velocity: i,
+            action: i,
+            home: 0.0,
+            offset: 0.0,
+            scale: 1.0,
+            bounds: Some([-2.0, 2.0]),
+            handoff_target: None,
+        }));
+        let completion = Completion::EndpointHold(limits);
+        let mut state = CompletionState::default();
+        let t0 = Instant::now();
+        let zeros_b = [0.0; POSITION];
+        let mut incoming = [];
+
+        // Joint error 0.25 <= max_joint_error (0.35) but RMSE 0.25 > joint_rmse (0.18): must NOT settle.
+        for tick in 0u32..=4 {
+            let now = t0 + period * tick;
+            let fb = ConstFeedback { pos: 0.25, at: now };
+            let body = BodyObservation {
+                first_observed: now,
+                last_observed: now,
+                angular_velocity_rad_per_s: [0.0; 3],
+                projected_gravity: target_g,
+                orientation_wxyz: None,
+            };
+            let vels = [0.0; ACTIONS];
+            let stage = state
+                .advance(
+                    &completion,
+                    &motion,
+                    TransitionFrame {
+                        elapsed: period * tick,
+                        observation: PolicyObservation {
+                            sequence: u64::from(tick),
+                            reference: PolicyReference::Transition {
+                                elapsed: period * tick,
+                            },
+                            feedback: &fb,
+                            body: Some(body),
+                            adopted: &[],
+                            previous_action: None,
+                            previous_targets_rad: &[],
+                            cutoff: now,
+                            deadline: now,
+                        },
+                        axes: &axes,
+                        velocities: &vels,
+                        previous_velocities: &vels,
+                        actor_body: &zeros_b,
+                        previous_body: &zeros_b,
+                    },
+                    &mut incoming,
+                )
+                .unwrap();
+            assert_eq!(stage, MotionStage::Actor);
+        }
+
+        // Now settle within all limits (pos=0.10, vel=0.10) for 3 ticks (5..=8) -> HoldingEndpoint!
+        let mut settled = false;
+        for tick in 5u32..=8 {
+            let now = t0 + period * tick;
+            let fb = ConstFeedback { pos: 0.10, at: now };
+            let body = BodyObservation {
+                first_observed: now,
+                last_observed: now,
+                angular_velocity_rad_per_s: [0.0; 3],
+                projected_gravity: target_g,
+                orientation_wxyz: None,
+            };
+            let vels = [0.10; ACTIONS];
+            let stage = state
+                .advance(
+                    &completion,
+                    &motion,
+                    TransitionFrame {
+                        elapsed: period * tick,
+                        observation: PolicyObservation {
+                            sequence: u64::from(tick),
+                            reference: PolicyReference::Transition {
+                                elapsed: period * tick,
+                            },
+                            feedback: &fb,
+                            body: Some(body),
+                            adopted: &[],
+                            previous_action: None,
+                            previous_targets_rad: &[],
+                            cutoff: now,
+                            deadline: now,
+                        },
+                        axes: &axes,
+                        velocities: &vels,
+                        previous_velocities: &vels,
+                        actor_body: &zeros_b,
+                        previous_body: &zeros_b,
+                    },
+                    &mut incoming,
+                )
+                .unwrap();
+            if stage == MotionStage::HoldingEndpoint {
+                settled = true;
+            }
+        }
+        assert!(
+            settled,
+            "self-contained EndpointHold must complete once settled within limits"
+        );
+
+        // Once HoldingEndpoint is entered, slow collapse/tilt past hold_gravity_error_rad must fail closed!
+        let collapsed_now = t0 + period * 9;
+        let fb = ConstFeedback {
+            pos: 0.10,
+            at: collapsed_now,
+        };
+        let collapsed_body = BodyObservation {
+            first_observed: collapsed_now,
+            last_observed: collapsed_now,
+            angular_velocity_rad_per_s: [0.0; 3],
+            projected_gravity: [1.0, 0.0, 0.0], // ~58 deg off from 32 deg pitch (> 0.35 rad)
+            orientation_wxyz: None,
+        };
+        let vels = [0.0; ACTIONS];
+        assert!(
+            state
+                .advance(
+                    &completion,
+                    &motion,
+                    TransitionFrame {
+                        elapsed: period * 9,
+                        observation: PolicyObservation {
+                            sequence: 9,
+                            reference: PolicyReference::Transition {
+                                elapsed: period * 9,
+                            },
+                            feedback: &fb,
+                            body: Some(collapsed_body),
+                            adopted: &[],
+                            previous_action: None,
+                            previous_targets_rad: &[],
+                            cutoff: collapsed_now,
+                            deadline: collapsed_now,
+                        },
+                        axes: &axes,
+                        velocities: &vels,
+                        previous_velocities: &vels,
+                        actor_body: &zeros_b,
+                        previous_body: &zeros_b,
+                    },
+                    &mut incoming,
+                )
+                .is_err(),
+            "HoldingEndpoint must reject slow orientation collapse"
         );
     }
 }
