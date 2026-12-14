@@ -67,6 +67,84 @@ impl Metadata {
             )),
         }
     }
+
+    pub fn optional_str(&self, key: &str) -> io::Result<Option<&str>> {
+        let mut properties = self.0.iter().filter(|property| property.key == key);
+        match (properties.next(), properties.next()) {
+            (None, _) => Ok(None),
+            (Some(property), None) if !property.value.is_empty() => Ok(Some(&property.value)),
+            (Some(_), None) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("ONNX optional metadata {key} must not be empty"),
+            )),
+            (Some(_), Some(_)) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("ONNX metadata contains duplicate {key} property"),
+            )),
+        }
+    }
+
+    pub fn optional_bool(&self, key: &str) -> io::Result<Option<bool>> {
+        match self.optional_str(key)? {
+            None => Ok(None),
+            Some("true") => Ok(Some(true)),
+            Some("false") => Ok(Some(false)),
+            Some(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("ONNX boolean metadata {key} must be \"true\" or \"false\""),
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn optional_bool_rejects_empty_invalid_and_duplicate_properties() {
+        let meta = Metadata(vec![
+            Property {
+                key: "a".into(),
+                value: "true".into(),
+            },
+            Property {
+                key: "b".into(),
+                value: "false".into(),
+            },
+            Property {
+                key: "empty".into(),
+                value: "".into(),
+            },
+            Property {
+                key: "bad".into(),
+                value: "1".into(),
+            },
+            Property {
+                key: "dup".into(),
+                value: "true".into(),
+            },
+            Property {
+                key: "dup".into(),
+                value: "true".into(),
+            },
+        ]);
+        assert_eq!(meta.optional_bool("absent").unwrap(), None);
+        assert_eq!(meta.optional_bool("a").unwrap(), Some(true));
+        assert_eq!(meta.optional_bool("b").unwrap(), Some(false));
+        assert_eq!(
+            meta.optional_bool("empty").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            meta.optional_bool("bad").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            meta.optional_bool("dup").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 }
 
 #[derive(Message)]

@@ -543,7 +543,7 @@ number after the cause is corrected.
 
 ### Initial posture and bounded motion receipts
 
-A velocity policy needs a `WalkEntry` before the mode can be published. Its joint centre is the verified model HOME in body order. Supply the projected-gravity centre and tolerances for gravity, joint error and angular speed. Control checks the same envelope at Acquire and against the stopped batch at HoldAndEnable. The device driver verifies authorization and the freshness of the body sample.
+A velocity or self-contained posture policy requires an `EntryGate` (`poses` or `poses_file`, plus gravity, joint-error, and optional RMSE/angular-speed tolerances) before the mode can be published. Omitting explicit joint positions in a pose defaults its centre to the verified ONNX model `HOME` in body order. Control checks the same admission envelope at Acquire and against the stopped batch at HoldAndEnable. The device driver verifies authorization and the freshness of the body sample.
 
 The original bounded plan disposition becomes queryable after its slot
 outcomes are committed and the Core has closed command admission. Physical

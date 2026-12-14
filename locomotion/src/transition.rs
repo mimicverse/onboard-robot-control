@@ -1,7 +1,12 @@
 // SPDX-FileCopyrightText: 2026 mimicverse.ai
 // SPDX-License-Identifier: GPL-3.0-only
 
-use crate::{ACTIONS, Axis, invalid, onnx::Metadata};
+use crate::{
+    ACTIONS, Axis, SettlingLimits,
+    entry::{QualifiedEntryGate, normalize_gravity},
+    invalid,
+    onnx::Metadata,
+};
 use onboard_robot_control_sdk::{BodyObservation, TransitionSchedule};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -10,6 +15,17 @@ use std::{
 };
 
 pub(super) const SEMANTICS: &str = "phase,target_pitch_rad,target_height_m";
+pub(super) const ZERO_COMMAND_SEMANTICS: &str = "zero_command";
+
+/// Configuration for a self-contained zero-command posture transition (no external trajectory reference).
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelfContainedTransition {
+    pub period: Duration,
+    pub tracking_angular_speed_rad_per_s: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_projected_gravity: Option<[f64; 3]>,
+}
 
 /// Direction selected by the assembled mode and checked against the model.
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -133,7 +149,12 @@ impl ReferenceCurve {
     }
 }
 
-pub(super) struct Motion {
+pub(super) enum Motion {
+    Trajectory(TrajectoryMotion),
+    SelfContained(SelfContainedMotion),
+}
+
+pub(super) struct TrajectoryMotion {
     pub schedule: TransitionSchedule,
     pub tail: Duration,
     pub endpoint: Duration,
@@ -142,17 +163,25 @@ pub(super) struct Motion {
     settle_s: f32,
     duration_s: f32,
     pub entry_joint_error_rad: f64,
-    entry_cos: f64,
-    entry_omega_squared: f64,
+    pub entry_gravity_error_rad: f64,
+    pub entry_angular_speed_rad_per_s: f64,
     tracking_cos: f64,
+    tracking_omega_squared: f64,
+}
+
+pub(super) struct SelfContainedMotion {
+    pub period: Duration,
+    pub schedule: Option<TransitionSchedule>,
+    pub tail: Duration,
+    pub target_gravity: [f64; 3],
     tracking_omega_squared: f64,
 }
 
 /// Reference-only values kept until the actor's joint order has been qualified.
 pub(super) struct Material {
-    pub motion: Motion,
+    pub motion: TrajectoryMotion,
     entry: BTreeMap<String, f64>,
-    bipedal_home: BTreeMap<String, f64>,
+    handoff_target: BTreeMap<String, f64>,
     reset_targets: BTreeMap<String, f64>,
     home: BTreeMap<String, f64>,
     offset: BTreeMap<String, f64>,
@@ -283,7 +312,7 @@ impl Material {
             return Err(invalid("invalid transition physical qualification limits"));
         }
         Ok(Self {
-            motion: Motion {
+            motion: TrajectoryMotion {
                 schedule: TransitionSchedule { period, slots },
                 tail,
                 endpoint,
@@ -292,13 +321,13 @@ impl Material {
                 settle_s: settle.as_secs_f32(),
                 duration_s: movement.as_secs_f32(),
                 entry_joint_error_rad: limits.entry_joint_error_rad,
-                entry_cos: limits.entry_gravity_error_rad.cos(),
-                entry_omega_squared,
+                entry_gravity_error_rad: limits.entry_gravity_error_rad,
+                entry_angular_speed_rad_per_s: limits.entry_angular_speed_rad_per_s,
                 tracking_cos: limits.tracking_gravity_error_rad.cos(),
                 tracking_omega_squared,
             },
             entry,
-            bipedal_home: bipedal.joint_positions,
+            handoff_target: bipedal.joint_positions,
             reset_targets,
             home: bank.quadrupedal_home.joint_positions,
             offset,
@@ -309,8 +338,10 @@ impl Material {
         &self,
         model_joints: &[String; ACTIONS],
         axes: &mut [Axis; ACTIONS],
-    ) -> io::Result<()> {
-        for axis in axes {
+    ) -> io::Result<QualifiedEntryGate> {
+        let mut entry_positions = [0.0; ACTIONS];
+        let mut reset_targets = [0.0; ACTIONS];
+        for (index, axis) in axes.iter_mut().enumerate() {
             let joint = &model_joints[axis.action];
             let stable = |actual: f32, expected: Option<&f64>| {
                 expected.is_some_and(|expected| (f64::from(actual) - expected).abs() <= 1e-6)
@@ -322,35 +353,31 @@ impl Material {
                     "transition actor HOME or offset differs from its reference",
                 ));
             }
-            axis.bipedal_home = Some(
+            axis.handoff_target = Some(
                 *self
-                    .bipedal_home
+                    .handoff_target
                     .get(joint)
                     .filter(|value| value.is_finite())
                     .ok_or_else(|| {
-                        invalid("transition bipedal home joint missing from its reference")
+                        invalid("transition handoff target joint missing from its reference")
                     })?,
             );
-            axis.reset_target = Some(
-                *self
-                    .reset_targets
-                    .get(joint)
-                    .filter(|value| value.is_finite())
-                    .ok_or_else(|| {
-                        invalid("transition startup target missing from its reference")
-                    })?,
-            );
-            axis.entry = Some(
-                *self
-                    .entry
-                    .get(joint)
-                    .filter(|value| value.is_finite())
-                    .ok_or_else(|| invalid("transition entry joint missing from its reference"))?,
-            );
+            reset_targets[index] = *self
+                .reset_targets
+                .get(joint)
+                .filter(|value| value.is_finite())
+                .ok_or_else(|| {
+                    invalid("transition reset target joint missing from its reference")
+                })?;
+            entry_positions[index] = *self
+                .entry
+                .get(joint)
+                .filter(|value| value.is_finite())
+                .ok_or_else(|| invalid("transition entry joint missing from its reference"))?;
         }
         if [
             &self.entry,
-            &self.bipedal_home,
+            &self.handoff_target,
             &self.reset_targets,
             &self.home,
             &self.offset,
@@ -362,11 +389,20 @@ impl Material {
                 "transition reference joint count differs from the model",
             ));
         }
-        Ok(())
+        let start_pitch = self.motion.command(Duration::ZERO)[1];
+        let (sin, cos) = f64::from(start_pitch).sin_cos();
+        QualifiedEntryGate::from_single(
+            [sin, 0.0, -cos],
+            entry_positions,
+            Some(reset_targets),
+            self.motion.entry_joint_error_rad,
+            self.motion.entry_gravity_error_rad,
+            Some(self.motion.entry_angular_speed_rad_per_s),
+        )
     }
 }
 
-impl Motion {
+impl TrajectoryMotion {
     pub(super) fn terminal_slots_remaining(&self, elapsed: Duration) -> Option<u32> {
         let period = self.schedule.period.as_nanos();
         let elapsed = elapsed.as_nanos();
@@ -375,8 +411,6 @@ impl Motion {
         }
         let offset = u32::try_from(elapsed / period).ok()?;
         let remaining = self.schedule.slots.get().checked_sub(offset)?;
-        // The forward policy sustains the endpoint after the planned blend.
-        // The reverse policy retains the bound bipedal target after the plan.
         Some(if self.is_reverse() {
             remaining.max(1)
         } else {
@@ -398,33 +432,197 @@ impl Motion {
         self.curve.sample(phase)
     }
 
+    pub fn end(&self) -> Duration {
+        self.schedule.period * self.schedule.slots.get()
+    }
+}
+
+impl Motion {
+    pub fn self_contained(
+        source: SelfContainedTransition,
+        model_gravity: Option<[f64; 3]>,
+    ) -> io::Result<Self> {
+        if source.period.is_zero() {
+            return Err(invalid(
+                "self-contained transition requires a positive control period",
+            ));
+        }
+        let omega = source.tracking_angular_speed_rad_per_s;
+        if !omega.is_finite() || omega <= 0.0 || !omega.powi(2).is_finite() {
+            return Err(invalid(
+                "self-contained transition requires a finite positive tracking angular speed limit",
+            ));
+        }
+        let target_gravity = match (source.target_projected_gravity, model_gravity) {
+            (Some(configured), Some(model)) => {
+                let g = normalize_gravity(configured)?;
+                let m = normalize_gravity(model)?;
+                let dot = g[0] * m[0] + g[1] * m[1] + g[2] * m[2];
+                if dot < 1.0_f64.to_radians().cos() {
+                    return Err(invalid(
+                        "self-contained transition target_projected_gravity differs from ONNX default_root_quat",
+                    ));
+                }
+                g
+            }
+            (Some(configured), None) => normalize_gravity(configured)?,
+            (None, Some(model)) => normalize_gravity(model)?,
+            (None, None) => {
+                return Err(invalid(
+                    "self-contained transition requires target_projected_gravity or ONNX default_root_quat",
+                ));
+            }
+        };
+        Ok(Self::SelfContained(SelfContainedMotion {
+            period: source.period,
+            schedule: None,
+            tail: Duration::ZERO,
+            target_gravity,
+            tracking_omega_squared: omega.powi(2),
+        }))
+    }
+
+    pub fn configure_endpoint_hold(
+        &mut self,
+        limits: SettlingLimits,
+    ) -> io::Result<SettlingLimits> {
+        match self {
+            Self::Trajectory(traj) => limits.qualify(traj.schedule.period, Some(traj.tail)),
+            Self::SelfContained(motion) => {
+                let qualified = limits.qualify(motion.period, None)?;
+                let period_ns = motion.period.as_nanos();
+                let timeout_ns = qualified.readiness_timeout.as_nanos();
+                let stable_ns = qualified.stable_for.as_nanos();
+                if !timeout_ns.is_multiple_of(period_ns) || !stable_ns.is_multiple_of(period_ns) {
+                    return Err(invalid(
+                        "Self-contained EndpointHold stable_for and readiness_timeout must be exact multiples of the control period",
+                    ));
+                }
+                let slots = u32::try_from(timeout_ns / period_ns)
+                    .ok()
+                    .and_then(NonZeroU32::new)
+                    .ok_or_else(bad_grid)?;
+                let tail_slots = u32::try_from(stable_ns / period_ns)
+                    .ok()
+                    .and_then(NonZeroU32::new)
+                    .ok_or_else(bad_grid)?;
+                if tail_slots > slots {
+                    return Err(invalid(
+                        "EndpointHold stable_for must not exceed readiness_timeout",
+                    ));
+                }
+                motion.schedule = Some(TransitionSchedule {
+                    period: motion.period,
+                    slots,
+                });
+                motion.tail = qualified.stable_for;
+                Ok(qualified)
+            }
+        }
+    }
+
+    pub(super) fn terminal_slots_remaining(&self, elapsed: Duration) -> Option<u32> {
+        match self {
+            Self::Trajectory(traj) => traj.terminal_slots_remaining(elapsed),
+            Self::SelfContained(_) => None,
+        }
+    }
+
+    pub fn schedule(&self) -> Option<TransitionSchedule> {
+        match self {
+            Self::Trajectory(traj) => Some(traj.schedule),
+            Self::SelfContained(motion) => motion.schedule,
+        }
+    }
+
+    pub fn period(&self) -> Duration {
+        match self {
+            Self::Trajectory(traj) => traj.schedule.period,
+            Self::SelfContained(motion) => motion.period,
+        }
+    }
+
+    pub fn tail(&self) -> Duration {
+        match self {
+            Self::Trajectory(traj) => traj.tail,
+            Self::SelfContained(motion) => motion.tail,
+        }
+    }
+
+    pub fn endpoint_time(&self) -> Duration {
+        match self {
+            Self::Trajectory(traj) => traj.endpoint,
+            Self::SelfContained(_) => Duration::ZERO,
+        }
+    }
+
+    pub fn settle_after(&self) -> Duration {
+        match self {
+            Self::Trajectory(traj) => traj.end(),
+            Self::SelfContained(_) => Duration::ZERO,
+        }
+    }
+
+    pub fn onset_deadline(&self) -> Option<Duration> {
+        match self {
+            Self::Trajectory(traj) => Some(traj.onset_deadline),
+            Self::SelfContained(_) => None,
+        }
+    }
+
+    pub fn is_reverse_trajectory(&self) -> bool {
+        matches!(self, Self::Trajectory(traj) if traj.is_reverse())
+    }
+
+    pub fn endpoint_gravity(&self) -> [f64; 3] {
+        match self {
+            Self::Trajectory(traj) => {
+                let [_, pitch, _] = traj.command(traj.end());
+                let (sin, cos) = f64::from(pitch).sin_cos();
+                [sin, 0.0, -cos]
+            }
+            Self::SelfContained(motion) => motion.target_gravity,
+        }
+    }
+
+    pub fn command(&self, elapsed: Duration) -> [f32; 3] {
+        match self {
+            Self::Trajectory(traj) => traj.command(elapsed),
+            Self::SelfContained(_) => [0.0, 0.0, 0.0],
+        }
+    }
+
     /// Common body angular-speed safety bound shared across all active transition stages
     /// (main motion, endpoint hold, receiver blending, and receiver support).
     pub fn angular_speed_within_tracking_limit(&self, body: BodyObservation) -> bool {
-        let omega_squared = body
-            .angular_velocity_rad_per_s
-            .iter()
-            .map(|value| value * value)
-            .sum::<f64>();
-        omega_squared.is_finite() && omega_squared <= self.tracking_omega_squared
-    }
-
-    pub fn qualifies(&self, body: BodyObservation, pitch: f32, elapsed: Duration) -> bool {
-        let (sin, cos) = f64::from(pitch).sin_cos();
-        let target = [sin, 0.0, -cos];
-        let (minimum_alignment, max_omega_squared) = if elapsed.is_zero() {
-            (self.entry_cos, self.entry_omega_squared)
-        } else {
-            (self.tracking_cos, self.tracking_omega_squared)
+        let limit = match self {
+            Self::Trajectory(traj) => traj.tracking_omega_squared,
+            Self::SelfContained(motion) => motion.tracking_omega_squared,
         };
         let omega_squared = body
             .angular_velocity_rad_per_s
             .iter()
             .map(|value| value * value)
             .sum::<f64>();
-        crate::gravity_aligned(body.projected_gravity, target, minimum_alignment)
-            && omega_squared.is_finite()
-            && omega_squared <= max_omega_squared
+        omega_squared.is_finite() && omega_squared <= limit
+    }
+
+    pub fn qualifies_tracking(&self, body: BodyObservation, command_pitch: f32) -> bool {
+        match self {
+            Self::Trajectory(traj) => {
+                let (sin, cos) = f64::from(command_pitch).sin_cos();
+                let target = [sin, 0.0, -cos];
+                let omega_squared = body
+                    .angular_velocity_rad_per_s
+                    .iter()
+                    .map(|value| value * value)
+                    .sum::<f64>();
+                crate::gravity_aligned(body.projected_gravity, target, traj.tracking_cos)
+                    && omega_squared.is_finite()
+                    && omega_squared <= traj.tracking_omega_squared
+            }
+            Self::SelfContained(_) => self.angular_speed_within_tracking_limit(body),
+        }
     }
 
     #[cfg(test)]
@@ -432,7 +630,7 @@ impl Motion {
         schedule: TransitionSchedule,
         tracking_omega_rad_per_s: f64,
     ) -> Self {
-        Self {
+        Self::Trajectory(TrajectoryMotion {
             schedule,
             tail: Duration::from_secs(2),
             endpoint: Duration::from_millis(2500),
@@ -452,11 +650,11 @@ impl Motion {
             settle_s: 0.2,
             duration_s: 2.3,
             entry_joint_error_rad: 0.12,
-            entry_cos: 0.1_f64.cos(),
-            entry_omega_squared: 0.4_f64.powi(2),
+            entry_gravity_error_rad: 0.1,
+            entry_angular_speed_rad_per_s: 0.4,
             tracking_cos: 0.75_f64.cos(),
             tracking_omega_squared: tracking_omega_rad_per_s.powi(2),
-        }
+        })
     }
 }
 
@@ -499,7 +697,7 @@ mod tests {
             pitch_rad: 0.56,
             target_height_m: 0.19,
         };
-        let mut motion = Motion {
+        let mut motion = TrajectoryMotion {
             schedule: TransitionSchedule {
                 period,
                 slots: NonZeroU32::new(245).unwrap(),
@@ -511,8 +709,8 @@ mod tests {
             settle_s: 0.3,
             duration_s: 1.6,
             entry_joint_error_rad: 0.025,
-            entry_cos: 1.0,
-            entry_omega_squared: 1.0,
+            entry_gravity_error_rad: 0.05,
+            entry_angular_speed_rad_per_s: 1.0,
             tracking_cos: 0.9,
             tracking_omega_squared: 1.0,
         };
@@ -533,34 +731,13 @@ mod tests {
     #[test]
     fn active_motion_enforces_finite_angular_speed_limit_without_exemption() {
         let now = std::time::Instant::now();
-        let motion = Motion {
-            schedule: TransitionSchedule {
+        let motion = Motion::test_reverse_with_tracking_omega(
+            TransitionSchedule {
                 period: Duration::from_millis(20),
                 slots: NonZeroU32::new(225).unwrap(),
             },
-            tail: Duration::from_secs(2),
-            endpoint: Duration::from_millis(2500),
-            onset_deadline: Duration::from_secs(3),
-            curve: ReferenceCurve::QualifiedEndpoints {
-                bipedal: Point {
-                    phase: 0.0,
-                    pitch_rad: 0.0,
-                    target_height_m: 0.24,
-                },
-                quadrupedal: Point {
-                    phase: 1.0,
-                    pitch_rad: 0.56,
-                    target_height_m: 0.19,
-                },
-            },
-            settle_s: 0.2,
-            duration_s: 2.3,
-            entry_joint_error_rad: 0.12,
-            entry_cos: 0.1_f64.cos(),
-            entry_omega_squared: 0.4_f64.powi(2),
-            tracking_cos: 0.75_f64.cos(),
-            tracking_omega_squared: 4.0_f64.powi(2),
-        };
+            4.0,
+        );
         let t_active = Duration::from_secs(1);
         let pitch = motion.command(t_active)[1];
         let (sin, cos) = f64::from(pitch).sin_cos();
@@ -572,7 +749,7 @@ mod tests {
             projected_gravity: aligned_gravity,
             orientation_wxyz: None,
         };
-        assert!(motion.qualifies(within_limit, pitch, t_active));
+        assert!(motion.qualifies_tracking(within_limit, pitch));
         assert!(motion.angular_speed_within_tracking_limit(within_limit));
 
         let exact_limit = BodyObservation {
@@ -582,7 +759,7 @@ mod tests {
             projected_gravity: aligned_gravity,
             orientation_wxyz: None,
         };
-        assert!(motion.qualifies(exact_limit, pitch, t_active));
+        assert!(motion.qualifies_tracking(exact_limit, pitch));
         assert!(motion.angular_speed_within_tracking_limit(exact_limit));
 
         let pure_yaw_over_limit = BodyObservation {
@@ -592,7 +769,7 @@ mod tests {
             projected_gravity: aligned_gravity,
             orientation_wxyz: None,
         };
-        assert!(!motion.qualifies(pure_yaw_over_limit, pitch, t_active));
+        assert!(!motion.qualifies_tracking(pure_yaw_over_limit, pitch));
         assert!(!motion.angular_speed_within_tracking_limit(pure_yaw_over_limit));
 
         let non_finite = BodyObservation {
@@ -602,7 +779,7 @@ mod tests {
             projected_gravity: aligned_gravity,
             orientation_wxyz: None,
         };
-        assert!(!motion.qualifies(non_finite, pitch, t_active));
+        assert!(!motion.qualifies_tracking(non_finite, pitch));
         assert!(!motion.angular_speed_within_tracking_limit(non_finite));
 
         let legacy_exemption = r#"{
