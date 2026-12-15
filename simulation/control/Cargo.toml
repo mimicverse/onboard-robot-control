@@ -20,6 +20,7 @@ onboard-hardware-sdk = { path = "../../target/inputs/onboard-hardware-sdk" }
 onboard-robot-control-assembly = { path = "../../assembly" }
 onboard-robot-control-runtime = { path = "../../runtime", features = ["simulation"] }
 onboard-robot-control-sdk = { path = "../../sdk" }
+onboard-robot-control-teaching = { path = "../../teaching" }
 parking_lot = "0.12"
 prost = "0.14"
 pyo3 = { version = "=0.30.1", default-features = false }

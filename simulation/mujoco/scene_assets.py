@@ -144,18 +144,31 @@ class Scene:
     actuator_parameters: dict
     _files: dict[str, bytes]
 
-    def preview_manifest(self, prefix: str, binding: str, joints: list[str]) -> dict:
+    def preview_manifest(
+        self,
+        prefix: str,
+        binding: str,
+        joints: list[str],
+        *,
+        gimbal_joints: list[str] | tuple[str, ...] = (),
+    ) -> dict:
         urdf = self._files[_URDF]
         movable = {joint.get("name") for joint in _xml(urdf, "URDF", "robot").findall("joint")
                    if joint.get("type") in ("revolute", "continuous")}
         if len(joints) != len(set(joints)) or not movable.issuperset(joints):
             raise ValueError("The simulation feedback joints do not match the frozen URDF")
-        return {
+        gimbal_list = list(gimbal_joints)
+        if len(gimbal_list) != len(set(gimbal_list)) or not set(joints).issuperset(gimbal_list):
+            raise ValueError("The simulation gimbal joints must be distinct members of the preview joints")
+        manifest = {
             "urdf": f"{prefix}/{_URDF}",
             "meshes": [f"{prefix}/{name}" for name in sorted(_urdf_meshes(urdf))],
             "binding": binding,
             "joints": {name: {"name": name, "direction": 1, "offset_rad": 0.0} for name in joints},
         }
+        if gimbal_list:
+            manifest["gimbal_joints"] = gimbal_list
+        return manifest
 
     def spec(self, *, enable_gimbal: bool = False) -> mujoco.MjSpec:
         """Assemble the specified Body geometry on the flat reference plane."""

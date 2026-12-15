@@ -129,6 +129,38 @@ fn unknown_submission(transaction: DeviceTransaction) -> Outcome {
     }
 }
 
+fn validate_service_window(
+    binding: &crate::RunBinding,
+    service_window: Duration,
+) -> io::Result<()> {
+    if binding.config.modes.iter().any(|mode| {
+        matches!(&mode.scope, ModeScope::Gimbal(mode)
+            if mode.service_period.saturating_add(mode.status_budget) >= service_window)
+    }) {
+        return Err(invalid(
+            "gimbal period and status budget exceed the hardware service window",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "simulation")]
+pub fn validate_gimbal_service_timing(
+    binding: &crate::RunBinding,
+    timing: onboard_hardware_sdk::gimbal::ServiceTiming,
+) -> io::Result<()> {
+    validate_service_window(binding, timing.service_window)?;
+    if binding.config.modes.iter().any(|mode| {
+        matches!(&mode.scope, ModeScope::Gimbal(mode)
+            if mode.command_budget <= timing.motion_start_margin)
+    }) {
+        return Err(invalid(
+            "gimbal command budget cannot cover the negotiated watchdog and adoption",
+        ));
+    }
+    Ok(())
+}
+
 impl<G: Control + Send + 'static> Core<GimbalDevice<G>>
 where
     G::Fence: 'static,
@@ -153,15 +185,7 @@ where
             sent_sample: None,
             binding_source: None,
         };
-        let service_window = device.backend.service_timing().service_window;
-        if binding.config.modes.iter().any(|mode| {
-            matches!(&mode.scope, ModeScope::Gimbal(mode)
-                if mode.service_period.saturating_add(mode.status_budget) >= service_window)
-        }) {
-            return Err(invalid(
-                "gimbal period and status budget exceed the hardware service window",
-            ));
-        }
+        validate_service_window(&binding, device.backend.service_timing().service_window)?;
         Self::open_device(
             binding,
             device,
@@ -314,7 +338,11 @@ where
                         Err(error)
                             if device.binding_source.is_none()
                                 && error.kind() == io::ErrorKind::TimedOut => {}
-                        Err(_) => {
+                        Err(error) => {
+                            eprintln!(
+                                "gimbal service loop exiting on body refresh (grant {}): {error}",
+                                owner.grant
+                            );
                             device.withdraw_body_feedback();
                             break;
                         }
@@ -362,7 +390,20 @@ where
                     }
                     Err(error) if error.kind() == io::ErrorKind::TimedOut => {}
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => return,
-                    _ => break,
+                    Err(error) => {
+                        eprintln!(
+                            "gimbal service loop exiting on read (grant {}): {error}",
+                            owner.grant
+                        );
+                        break;
+                    }
+                    Ok(_) => {
+                        eprintln!(
+                            "gimbal service loop exiting on generation mismatch (grant {})",
+                            owner.grant
+                        );
+                        break;
+                    }
                 }
             }
             let _ = core.close(&owner, None);
@@ -390,7 +431,18 @@ where
         core.record
             .save_submission(id, &unknown_submission(transaction), false)?;
         let stop = matches!(prepared.command, GimbalCommand::Stop);
-        let mut device = match lock_gimbal_device(core, stop, prepared.end) {
+        let wait_end = if stop {
+            prepared.end
+        } else {
+            let status_budget = core.gimbal_mode(prepared.owner.mode).status_budget;
+            let wait = status_budget
+                .saturating_mul(2)
+                .max(Duration::from_millis(50));
+            Instant::now()
+                .checked_add(wait)
+                .map_or(prepared.end, |limit| limit.min(prepared.end))
+        };
+        let mut device = match lock_gimbal_device(core, stop, wait_end) {
             Ok(device) => device,
             Err(reason) => return Ok(Outcome::Denied(reason.into())),
         };
@@ -638,21 +690,16 @@ fn lock_gimbal_device<G: Control + Send + 'static>(
 where
     G::Fence: 'static,
 {
-    if stop {
-        core.lock_ordinary_until(
-            end,
-            "gimbal STOP deadline expired waiting for the device owner",
-            "gimbal device owner is busy",
-        )
+    let timeout_message = if stop {
+        "gimbal STOP deadline expired waiting for the device owner"
+    } else {
+        "gimbal device owner is busy"
+    };
+    core.lock_ordinary_until(end, timeout_message, "gimbal device owner is busy")
         .map_err(|error| match error.kind() {
-            io::ErrorKind::TimedOut => "gimbal STOP deadline expired waiting for the device owner",
+            io::ErrorKind::TimedOut => timeout_message,
             _ => "gimbal device owner is busy",
         })
-    } else {
-        core.ordinary
-            .try_lock()
-            .map_err(|_| "gimbal device owner is busy")
-    }
 }
 
 fn resolve_device_command<G: Control>(
@@ -795,5 +842,161 @@ fn close_live_gimbal_grant<G: Control + Send + 'static>(
     };
     if let Some(live) = live {
         let _ = core.close(&live, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DeviceBinding, Mode, RunBinding, RunConfig, Source, SourceRole};
+    use onboard_hardware_sdk::gimbal::{GimbalCapabilities, GimbalStatus, ServiceTiming};
+    use onboard_hardware_sdk::{CommandBackend, HardwareBackend};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[derive(Clone)]
+    struct StubFence;
+
+    impl Fence for StubFence {
+        fn close(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct StubGimbal;
+
+    impl HardwareBackend for StubGimbal {
+        type Capabilities = Option<Arc<GimbalCapabilities>>;
+        type Observation = GimbalStatus;
+
+        fn capabilities(&self) -> &Self::Capabilities {
+            &None
+        }
+
+        fn read(&mut self, _deadline: Instant) -> io::Result<Self::Observation> {
+            Err(io::Error::new(io::ErrorKind::TimedOut, "stub"))
+        }
+    }
+
+    impl CommandBackend for StubGimbal {
+        type Command = DeviceCommand;
+        type Receipt = hw::Receipt;
+
+        fn acquire(&mut self, _deadline: Instant) -> io::Result<hw::Generation> {
+            Ok(hw::Generation(1))
+        }
+
+        fn submit(
+            &mut self,
+            _transaction: hw::Transaction,
+            _command: Self::Command,
+            _deadline: Instant,
+        ) -> io::Result<Self::Receipt> {
+            Err(io::Error::other("stub"))
+        }
+
+        fn query(&mut self, _transaction: hw::Transaction) -> Option<&Self::Receipt> {
+            None
+        }
+
+        fn revoke(&mut self, _generation: hw::Generation, _deadline: Instant) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Control for StubGimbal {
+        type Fence = StubFence;
+
+        fn service_timing(&self) -> ServiceTiming {
+            ServiceTiming {
+                service_window: Duration::from_millis(25),
+                motion_start_margin: Duration::from_millis(5),
+                renewal: None,
+            }
+        }
+
+        fn fence(&self, _generation: hw::Generation) -> io::Result<Self::Fence> {
+            Ok(StubFence)
+        }
+
+        fn submit_guarded<G>(
+            &mut self,
+            _transaction: hw::Transaction,
+            _command: Self::Command,
+            _deadline: Instant,
+            _guard: impl FnOnce() -> io::Result<G>,
+        ) -> io::Result<hw::Receipt> {
+            Err(io::Error::other("stub"))
+        }
+    }
+
+    fn open_test_gimbal_core(
+        tag: &str,
+    ) -> (Arc<Core<GimbalDevice<StubGimbal>>>, std::path::PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("gimbal-lock-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let record = dir.join("control.sqlite");
+        let mut sources = BTreeMap::new();
+        sources.insert(
+            (1000, SourceRole::Independent),
+            Source {
+                identity: "console".into(),
+                generation: 1,
+                role: SourceRole::Independent,
+                modes: BTreeSet::from(["discrete".to_owned()]),
+            },
+        );
+        let binding = RunBinding {
+            config: RunConfig {
+                identity: "test-gimbal".into(),
+                device: DeviceBinding::Gimbal {
+                    resource: "gimbal-0".into(),
+                },
+                sources,
+                modes: vec![Mode {
+                    name: "discrete".into(),
+                    priority: 1,
+                    preempts: BTreeSet::new(),
+                    scope: ModeScope::Gimbal(GimbalMode {
+                        yaw_deg: [-30.0, 30.0],
+                        pitch_deg: [-15.0, 20.0],
+                        body_joints: None,
+                        service_period: Duration::from_millis(12),
+                        status_budget: Duration::from_millis(10),
+                        command_budget: Duration::from_secs(120),
+                    }),
+                }],
+                observation_readers: 1,
+                max_grant: Duration::from_secs(3600),
+                protection_budget: Duration::from_secs(1),
+            },
+            valid_for: Duration::from_secs(3600),
+            reclaim_after: Duration::from_secs(3600),
+        };
+        let core =
+            Core::open_gimbal_with_body(binding, &record, || Ok((StubGimbal, None))).unwrap();
+        (core, dir)
+    }
+
+    #[test]
+    fn lock_gimbal_device_waits_for_release_and_distinguishes_stop_timeout() {
+        let (core, dir) = open_test_gimbal_core("lock");
+        let holder = core.ordinary.lock().unwrap();
+        let non_stop = lock_gimbal_device(&core, false, Instant::now() + Duration::from_millis(5));
+        assert_eq!(non_stop.err(), Some("gimbal device owner is busy"));
+        let stop = lock_gimbal_device(&core, true, Instant::now() + Duration::from_millis(5));
+        assert_eq!(
+            stop.err(),
+            Some("gimbal STOP deadline expired waiting for the device owner")
+        );
+        let core_bg = Arc::clone(&core);
+        let waiter = thread::spawn(move || {
+            lock_gimbal_device(&core_bg, false, Instant::now() + Duration::from_millis(250)).is_ok()
+        });
+        thread::sleep(Duration::from_millis(15));
+        drop(holder);
+        assert!(waiter.join().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

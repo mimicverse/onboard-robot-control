@@ -82,21 +82,29 @@ impl Startup {
 
 pub(super) struct Listeners {
     startup: Arc<Startup>,
-    wake: UnixStream,
+    wake: Arc<UnixStream>,
     stopped: UnixStream,
+    fatal: Arc<Mutex<Option<io::Error>>>,
+    on_fatal: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Listeners {
-    pub fn new() -> io::Result<Self> {
+    pub fn new(on_fatal: Arc<dyn Fn() + Send + Sync>) -> io::Result<Self> {
         let (wake, stopped) = UnixStream::pair()?;
         Ok(Self {
             startup: Arc::new(Startup {
                 state: Mutex::new(State::Starting),
                 changed: Condvar::new(),
             }),
-            wake,
+            wake: Arc::new(wake),
             stopped,
+            fatal: Arc::new(Mutex::new(None)),
+            on_fatal,
         })
+    }
+
+    pub fn take_fatal(&self) -> Option<io::Error> {
+        self.fatal.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     pub fn start(&self) {
@@ -118,6 +126,9 @@ impl Listeners {
         let listener = endpoint.listener.try_clone()?;
         let stopped = self.stopped.try_clone()?;
         let startup = Arc::clone(&self.startup);
+        let wake = Arc::clone(&self.wake);
+        let fatal = Arc::clone(&self.fatal);
+        let on_fatal = Arc::clone(&self.on_fatal);
         thread::Builder::new().spawn_scoped(scope, move || {
             if !startup.started() {
                 return;
@@ -133,6 +144,7 @@ impl Listeners {
                     &run,
                 ) {
                     eprintln!("control endpoint accept: {error}");
+                    record_fatal_error(&fatal, &startup, &wake, on_fatal.as_ref(), error);
                 }
                 for peer in sessions.lock().unwrap().values() {
                     let _ = peer.shutdown(Shutdown::Both);
@@ -149,6 +161,8 @@ impl Drop for Listeners {
     }
 }
 
+const MAX_TRANSIENT_ACCEPT_FAILURES: usize = 20;
+
 fn accept<'scope>(
     listener: &UnixListener,
     stopped: &UnixStream,
@@ -162,6 +176,7 @@ fn accept<'scope>(
         events: libc::POLLIN,
         revents: 0,
     });
+    let mut transient_failures = 0usize;
     loop {
         // SAFETY: Both descriptors remain open and poll borrows the array only for this call.
         if unsafe {
@@ -181,8 +196,17 @@ fn accept<'scope>(
         if descriptors[1].revents != 0 {
             return Ok(());
         }
+        if descriptors[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "control endpoint listener socket failed",
+            ));
+        }
         let peer = match listener.accept() {
-            Ok((peer, _)) => peer,
+            Ok((peer, _)) => {
+                transient_failures = 0;
+                peer
+            }
             Err(error)
                 if matches!(
                     error.kind(),
@@ -193,11 +217,23 @@ fn accept<'scope>(
             {
                 continue;
             }
-            Err(error) => {
-                eprintln!("control endpoint accept failed: {error}");
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+                ) =>
+            {
+                transient_failures += 1;
+                if transient_failures >= MAX_TRANSIENT_ACCEPT_FAILURES {
+                    return Err(error);
+                }
+                eprintln!(
+                    "control endpoint accept transiently failed ({transient_failures}/{MAX_TRANSIENT_ACCEPT_FAILURES}): {error}"
+                );
                 thread::sleep(std::time::Duration::from_millis(10));
                 continue;
             }
+            Err(error) => return Err(error),
         };
         let connection = {
             let mut live = sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -238,5 +274,62 @@ impl Drop for Connection<'_> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.fd);
+    }
+}
+
+fn record_fatal_error(
+    fatal: &Mutex<Option<io::Error>>,
+    startup: &Startup,
+    wake: &UnixStream,
+    on_fatal: &(dyn Fn() + Send + Sync),
+    error: io::Error,
+) {
+    let mut slot = fatal.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        *slot = Some(error);
+    }
+    drop(slot);
+    startup.set(State::Stopping);
+    let _ = wake.shutdown(Shutdown::Write);
+    on_fatal();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn fatal_listener_error_invokes_callback_stops_siblings_and_records_error() {
+        let dir =
+            std::env::temp_dir().join(format!("runtime-endpoint-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let endpoint = Endpoint::bind(dir.join("test.sock")).unwrap();
+        let notified = Arc::new(AtomicBool::new(false));
+        let notified_flag = Arc::clone(&notified);
+        let listeners = Listeners::new(Arc::new(move || {
+            notified_flag.store(true, Ordering::Release);
+        }))
+        .unwrap();
+        thread::scope(|scope| {
+            listeners
+                .accept(scope, &endpoint, 2, |_peer| Ok(()))
+                .unwrap();
+            listeners.start();
+            record_fatal_error(
+                &listeners.fatal,
+                &listeners.startup,
+                &listeners.wake,
+                listeners.on_fatal.as_ref(),
+                io::Error::new(io::ErrorKind::BrokenPipe, "simulated poll failure"),
+            );
+        });
+        assert!(notified.load(Ordering::Acquire));
+        assert_eq!(
+            listeners.take_fatal().expect("fatal error").kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

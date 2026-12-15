@@ -146,7 +146,7 @@ def _verify_python_host(python: Path) -> tuple[str, str]:
 
 
 def _stage_workspace(ws: Path) -> None:
-    for crate in ("sdk", "core", "locomotion", "runtime", "assembly"):
+    for crate in ("sdk", "core", "locomotion", "runtime", "assembly", "teaching"):
         shutil.copytree(ROOT / crate, ws / crate)
     shutil.copytree(
         ROOT / "simulation/control",
@@ -219,7 +219,10 @@ def _compile_binary(
         graph_packages = {line.split()[0] for line in graph.splitlines()}
         internal = {
             ROLE,
-            *("onboard-robot-control-" + name for name in ("assembly", "core", "locomotion", "runtime")),
+            *(
+                "onboard-robot-control-" + name
+                for name in ("assembly", "core", "locomotion", "runtime", "teaching")
+            ),
         }
         if {name for name in graph_packages if name.startswith("onboard-")} != pins.keys() | internal:
             raise ValueError("Unexpected first-party Simulation Control dependency")

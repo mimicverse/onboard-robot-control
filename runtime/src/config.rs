@@ -79,6 +79,63 @@ pub struct Control<Mode, Device> {
     protection_budget: Duration,
 }
 
+fn default_gimbal_control_lifetime() -> Duration {
+    Duration::from_secs(3600)
+}
+
+fn default_gimbal_protection_budget() -> Duration {
+    Duration::from_secs(1)
+}
+
+/// Low-power watchdog-protected gimbal control profile with explicit gimbal-only timing defaults.
+/// Writable body `Control<BodyModeInput<..>, BodyDevice<..>>` deliberately does NOT share these
+/// defaults and requires all safety lifetimes to be declared explicitly.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GimbalControl {
+    identity: String,
+    #[serde(default = "default_gimbal_control_lifetime")]
+    valid_for: Duration,
+    #[serde(default = "default_gimbal_control_lifetime")]
+    reclaim_after: Duration,
+    sources: Vec<SourceInput>,
+    modes: Vec<GimbalModeInput>,
+    device: GimbalResource,
+    observation_readers: usize,
+    #[serde(default = "default_gimbal_control_lifetime")]
+    max_grant: Duration,
+    #[serde(default = "default_gimbal_protection_budget")]
+    protection_budget: Duration,
+}
+
+impl HostControl for GimbalControl {
+    fn observation_readers(&self) -> usize {
+        self.observation_readers
+    }
+}
+
+impl GimbalControl {
+    pub(super) fn qualify_gimbal(
+        self,
+        dispatch: &[SkillDispatch],
+        qualify_report_age: impl Fn(Duration) -> io::Result<()>,
+        allow_shared_role_uid: bool,
+    ) -> io::Result<ControlConfig<PolicyMode>> {
+        Control {
+            identity: self.identity,
+            valid_for: self.valid_for,
+            reclaim_after: self.reclaim_after,
+            sources: self.sources,
+            modes: self.modes,
+            device: self.device,
+            observation_readers: self.observation_readers,
+            max_grant: self.max_grant,
+            protection_budget: self.protection_budget,
+        }
+        .qualify_gimbal(dispatch, qualify_report_age, allow_shared_role_uid)
+    }
+}
+
 pub(super) trait HostControl {
     fn observation_readers(&self) -> usize;
 
@@ -140,6 +197,14 @@ pub(super) struct ObserverBodyFeedback<Source> {
     pub(super) max_span: Duration,
 }
 
+fn default_observer_max_feedback_age() -> Duration {
+    Duration::from_millis(1500)
+}
+
+fn default_observer_max_sample_span() -> Duration {
+    Duration::from_millis(50)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 #[serde(bound(deserialize = "Source: Deserialize<'de>"))]
@@ -147,7 +212,9 @@ pub(super) struct ObserverControl<Source> {
     observation_only: bool,
     pub(super) identity: String,
     pub(super) observation_readers: NonZeroUsize,
+    #[serde(default = "default_observer_max_feedback_age")]
     pub(super) max_feedback_age: Duration,
+    #[serde(default = "default_observer_max_sample_span")]
     pub(super) max_sample_span: Duration,
     #[serde(default = "Option::default")]
     pub(super) body_feedback: Option<ObserverBodyFeedback<Source>>,
@@ -257,14 +324,29 @@ enum Scope {
     },
 }
 
+fn default_gimbal_service_period() -> Duration {
+    Duration::from_millis(12)
+}
+
+fn default_gimbal_status_budget() -> Duration {
+    Duration::from_millis(10)
+}
+
+fn default_gimbal_command_budget() -> Duration {
+    Duration::from_secs(120)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GimbalInput {
     yaw_deg: [f32; 2],
     pitch_deg: [f32; 2],
     body_joints: Option<GimbalBodyInput>,
+    #[serde(default = "default_gimbal_service_period")]
     service_period: Duration,
+    #[serde(default = "default_gimbal_status_budget")]
     status_budget: Duration,
+    #[serde(default = "default_gimbal_command_budget")]
     command_budget: Duration,
 }
 
@@ -385,7 +467,7 @@ impl<Input, C: HostControl> Config<Input, C> {
         Ok(config)
     }
 
-    pub(super) fn validate_profile(&self) -> io::Result<BTreeSet<PathBuf>> {
+    pub(super) fn validate_profile(&self) -> io::Result<QualifiedPaths> {
         let sockets = &self.sockets;
         if [
             self.startup_budget,
@@ -394,6 +476,7 @@ impl<Input, C: HostControl> Config<Input, C> {
         ]
         .iter()
         .any(Duration::is_zero)
+            || Instant::now().checked_add(self.startup_budget).is_none()
             || (self.control.observation_readers() == 0) != sockets.observations.is_empty()
         {
             return Err(invalid(
@@ -406,18 +489,41 @@ impl<Input, C: HostControl> Config<Input, C> {
         if !self.runtime_directory.is_absolute() || !self.persistent_directory.is_absolute() {
             return Err(invalid("provider directories and files must be absolute"));
         }
-        let mut configured = BTreeSet::new();
-        for path in [&self.ledger, &sockets.lock]
-            .into_iter()
-            .chain(endpoints.clone())
-        {
+        let runtime_dir = normalize_abs_path(&self.runtime_directory);
+        let persistent_dir = normalize_abs_path(&self.persistent_directory);
+        if runtime_dir.starts_with(&persistent_dir) || persistent_dir.starts_with(&runtime_dir) {
+            return Err(invalid(
+                "persistent directory overlaps the runtime directory",
+            ));
+        }
+        let mut files = BTreeSet::new();
+        let check_child = |path: &Path,
+                           expected_parent: &Path,
+                           files: &mut BTreeSet<PathBuf>|
+         -> io::Result<()> {
             if !path.is_absolute() {
                 return Err(invalid("provider directories and files must be absolute"));
             }
             provider_filename(path)?;
-            if !configured.insert(path.clone()) {
+            let parent = path
+                .parent()
+                .ok_or_else(|| invalid("missing provider directory"))?;
+            if normalize_abs_path(parent) != expected_parent {
+                return Err(invalid("provider file is outside its configured directory"));
+            }
+            let normalized = normalize_abs_path(path);
+            if normalized == runtime_dir
+                || normalized == persistent_dir
+                || !files.insert(normalized)
+            {
                 return Err(invalid("runtime endpoint paths must be distinct"));
             }
+            Ok(())
+        };
+        check_child(&self.ledger, &persistent_dir, &mut files)?;
+        check_child(&sockets.lock, &runtime_dir, &mut files)?;
+        for path in endpoints.clone() {
+            check_child(path, &runtime_dir, &mut files)?;
         }
         for path in endpoints {
             SocketAddr::from_pathname(path)?;
@@ -440,13 +546,17 @@ impl<Input, C: HostControl> Config<Input, C> {
                 "observation-only Body requires passive observation permissions",
             ));
         }
-        Ok(configured)
+        Ok(QualifiedPaths {
+            runtime_directory: runtime_dir,
+            persistent_directory: persistent_dir,
+            files,
+        })
     }
 
     pub(super) fn validate_host_paths(
         &mut self,
         require_service_directories: bool,
-    ) -> io::Result<BTreeSet<PathBuf>> {
+    ) -> io::Result<QualifiedPaths> {
         let sockets = &mut self.sockets;
         let runtime = directory(&self.runtime_directory)?;
         let persistent = directory(&self.persistent_directory)?;
@@ -500,16 +610,107 @@ impl<Input, C: HostControl> Config<Input, C> {
                 .iter_mut()
                 .map(|permit| &mut permit.path),
         );
-        let mut paths = BTreeSet::from([sockets.lock.clone(), self.ledger.clone()]);
+        let mut files = BTreeSet::from([sockets.lock.clone(), self.ledger.clone()]);
         for path in endpoints {
             *path = child(path, &runtime)?;
             SocketAddr::from_pathname(&*path)?;
-            if !paths.insert(path.clone()) {
+            if *path == runtime || *path == persistent || !files.insert(path.clone()) {
                 return Err(invalid("runtime endpoint paths must be distinct"));
             }
         }
-        Ok(paths)
+        Ok(QualifiedPaths {
+            runtime_directory: runtime,
+            persistent_directory: persistent,
+            files,
+        })
     }
+}
+
+/// Normalized runtime/persistent directories and endpoint files for one qualified host profile.
+#[derive(Clone, Debug)]
+pub struct QualifiedPaths {
+    pub runtime_directory: PathBuf,
+    pub persistent_directory: PathBuf,
+    pub files: BTreeSet<PathBuf>,
+}
+
+impl QualifiedPaths {
+    pub fn reserved(&self) -> BTreeSet<PathBuf> {
+        let mut all = self.files.clone();
+        all.insert(self.runtime_directory.clone());
+        all.insert(self.persistent_directory.clone());
+        all
+    }
+
+    pub fn insert_extra(&mut self, path: &Path, message: &str) -> io::Result<()> {
+        if !path.is_absolute() {
+            return Err(invalid(message));
+        }
+        let normalized = normalize_abs_path(path);
+        if normalized == self.runtime_directory
+            || normalized == self.persistent_directory
+            || !self.files.insert(normalized)
+        {
+            return Err(invalid(message));
+        }
+        Ok(())
+    }
+
+    pub fn check_disjoint(&self, other: &Self) -> io::Result<()> {
+        for a in [&self.runtime_directory, &self.persistent_directory] {
+            for b in [&other.runtime_directory, &other.persistent_directory] {
+                if a.starts_with(b) || b.starts_with(a) {
+                    return Err(invalid(
+                        "host runtime and persistent directories must not overlap",
+                    ));
+                }
+            }
+        }
+        let self_all = self.reserved();
+        let other_all = other.reserved();
+        let overlaps = |a: &Path, b: &Path| a.starts_with(b) || b.starts_with(a);
+        if self_all
+            .iter()
+            .any(|s| other_all.iter().any(|o| overlaps(s, o)))
+        {
+            return Err(invalid("host runtime paths must be disjoint"));
+        }
+        Ok(())
+    }
+}
+
+/// Normalize an absolute path by canonicalizing existing ancestor prefixes
+/// (resolving symlinks) and lexically collapsing `.` and `..` components on
+/// any not-yet-created suffix so cold validation detects aliased paths.
+pub(crate) fn normalize_abs_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut normalized = PathBuf::new();
+    let mut prefix_exists = true;
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::Normal(segment) => {
+                normalized.push(segment);
+                if prefix_exists {
+                    match fs::canonicalize(&normalized) {
+                        Ok(canonical) => normalized = canonical,
+                        Err(_) => prefix_exists = false,
+                    }
+                }
+            }
+            Component::ParentDir => {
+                normalized.pop();
+                if !prefix_exists && let Ok(canonical) = fs::canonicalize(&normalized) {
+                    normalized = canonical;
+                    prefix_exists = true;
+                }
+            }
+        }
+    }
+    normalized
 }
 
 fn directory(path: &Path) -> io::Result<PathBuf> {
@@ -944,6 +1145,7 @@ impl Control<GimbalModeInput, GimbalResource> {
         self,
         dispatch: &[SkillDispatch],
         qualify_report_age: impl Fn(Duration) -> io::Result<()>,
+        allow_shared_role_uid: bool,
     ) -> io::Result<ControlConfig<PolicyMode>> {
         for body in self
             .modes
@@ -952,7 +1154,7 @@ impl Control<GimbalModeInput, GimbalResource> {
         {
             qualify_report_age(body.max_report_age)?;
         }
-        let (control, ()) = self.configure(false, |device, modes| {
+        let (control, ()) = self.configure(allow_shared_role_uid, |device, modes| {
             let modes = modes
                 .into_iter()
                 .map(|mode| Mode {
@@ -1326,5 +1528,166 @@ mod tests {
                 .max_retained_feedback_batches()
                 .is_err()
         );
+    }
+
+    fn gimbal_control_json(sources_json: &str) -> String {
+        format!(
+            r#"{{
+                "identity": "test-gimbal",
+                "observation_readers": 1,
+                "device": {{ "resource": "gimbal-0" }},
+                "sources": {sources_json},
+                "modes": [{{
+                    "name": "discrete",
+                    "priority": 1,
+                    "preempts": [],
+                    "scope": {{ "yaw_deg": [-30.0, 30.0], "pitch_deg": [-15.0, 20.0] }}
+                }}]
+            }}"#
+        )
+    }
+
+    #[test]
+    fn gimbal_defaults_observer_defaults_and_shared_role_uid_isolation() {
+        let single_source = r#"[{"uid":982,"identity":"console","generation":1,"role":"independent","modes":["discrete"]}]"#;
+        let qualified = serde_json::from_str::<GimbalControl>(&gimbal_control_json(single_source))
+            .unwrap()
+            .qualify_gimbal(&[], |_| Ok(()), false)
+            .unwrap();
+        assert_eq!(qualified.valid_for, Duration::from_secs(3600));
+        assert_eq!(qualified.reclaim_after, Duration::from_secs(3600));
+        assert_eq!(qualified.config.max_grant, Duration::from_secs(3600));
+        assert_eq!(qualified.config.protection_budget, Duration::from_secs(1));
+        let ModeScope::Gimbal(mode) = &qualified.config.modes[0].scope else {
+            panic!("expected gimbal mode");
+        };
+        assert_eq!(mode.service_period, Duration::from_millis(12));
+        assert_eq!(mode.status_budget, Duration::from_millis(10));
+        assert_eq!(mode.command_budget, Duration::from_secs(120));
+
+        // Writable body Control MUST reject configs that omit any safety lifetime field.
+        let body_missing_lifetimes = r#"{
+            "identity": "test-body",
+            "observation_readers": 1,
+            "device": {
+                "max_feedback_age": { "secs": 0, "nanos": 50000000 },
+                "max_sample_span": { "secs": 0, "nanos": 5000000 },
+                "adoption_margin": { "secs": 0, "nanos": 5000000 },
+                "stopped_velocity_rad_per_s": 0.05,
+                "stop_confirmation": {
+                    "minimum_duration": { "secs": 0, "nanos": 10000000 },
+                    "max_sample_gap": { "secs": 0, "nanos": 20000000 }
+                }
+            },
+            "sources": [],
+            "modes": []
+        }"#;
+        let err = serde_json::from_str::<Control<BodyModeInput<()>, BodyDevice<()>>>(
+            body_missing_lifetimes,
+        )
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("valid_for"), "got: {err}");
+
+        // Observer defaults max_feedback_age >= 1500ms.
+        let observer: ObserverControl<()> = serde_json::from_str(
+            r#"{"observation_only":true,"identity":"test-observer","observation_readers":1}"#,
+        )
+        .unwrap();
+        assert!(observer.max_feedback_age >= Duration::from_millis(1500));
+        assert_eq!(observer.max_sample_span, Duration::from_millis(50));
+
+        // Shared UID across distinct roles requires opt-in allow_shared_role_uid.
+        let shared_sources = r#"[
+            {"uid":1000,"identity":"console","generation":1,"role":"independent","modes":["discrete"]},
+            {"uid":1000,"identity":"skill","generation":1,"role":"skill_runtime","modes":["discrete"]}
+        ]"#;
+        let raw = gimbal_control_json(shared_sources);
+        assert!(
+            serde_json::from_str::<GimbalControl>(&raw)
+                .unwrap()
+                .qualify_gimbal(&[], |_| Ok(()), false)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("multiple sources use the same UID")
+        );
+        let shared = serde_json::from_str::<GimbalControl>(&raw)
+            .unwrap()
+            .qualify_gimbal(&[], |_| Ok(()), true)
+            .unwrap();
+        assert_eq!(shared.config.sources.len(), 2);
+    }
+
+    #[test]
+    fn validate_profile_and_qualified_paths_reject_aliasing_nesting_and_overflow() {
+        let make_config =
+            |rt: &str, st: &str| Config::<(), Control<BodyModeInput<()>, BodyDevice<()>>> {
+                version: 2,
+                runtime_directory: PathBuf::from(rt),
+                persistent_directory: PathBuf::from(st),
+                sockets: Sockets {
+                    lock: PathBuf::from(format!("{rt}/lock")),
+                    control: PathBuf::from(format!("{rt}/control.sock")),
+                    skill: PathBuf::from(format!("{rt}/skill.sock")),
+                    management: PathBuf::from(format!("{rt}/manage.sock")),
+                    observations: Vec::new(),
+                },
+                ledger: PathBuf::from(format!("{st}/originals.sqlite")),
+                supervisor_uid: 1000,
+                startup_budget: Duration::from_secs(5),
+                local_io_budget: Duration::from_secs(2),
+                shutdown_check_period: Duration::from_millis(10),
+                max_connections_per_endpoint: NonZeroUsize::new(4).unwrap(),
+                control: sample_control(Vec::new()),
+                hardware: (),
+            };
+
+        let body = make_config("/nonexistent/rt", "/nonexistent/state")
+            .validate_profile()
+            .unwrap();
+        let gimbal = make_config("/nonexistent/grt", "/nonexistent/gstate")
+            .validate_profile()
+            .unwrap();
+        body.check_disjoint(&gimbal).unwrap();
+
+        // Cross-class directory nesting & file-as-ancestor are rejected cleanly.
+        let nested = make_config("/nonexistent/grt", "/nonexistent/rt/gstate")
+            .validate_profile()
+            .unwrap();
+        assert!(body.check_disjoint(&nested).is_err());
+        let mut with_extra = body.clone();
+        with_extra
+            .insert_extra(Path::new("/nonexistent/grt/control.sock"), "collision")
+            .unwrap();
+        assert!(with_extra.check_disjoint(&gimbal).is_err());
+
+        // Parent dir parity and startup_budget overflow.
+        let mut bad = make_config("/nonexistent/rt", "/nonexistent/state");
+        bad.sockets.control = PathBuf::from("/nonexistent/other/control.sock");
+        assert!(bad.validate_profile().is_err());
+        let mut bad_ledger = make_config("/nonexistent/rt", "/nonexistent/state");
+        bad_ledger.ledger = PathBuf::from("/nonexistent/rt/originals.sqlite");
+        assert!(bad_ledger.validate_profile().is_err());
+        let mut overflow = make_config("/nonexistent/rt", "/nonexistent/state");
+        overflow.startup_budget = Duration::MAX;
+        assert!(overflow.validate_profile().is_err());
+
+        // Symlink and `..` normalization.
+        let dir = std::env::temp_dir().join(format!("runtime-norm-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let real = dir.join("real");
+        fs::create_dir_all(&real).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(
+            normalize_abs_path(&link.join("sub").join("..").join("control.sock")),
+            fs::canonicalize(&real).unwrap().join("control.sock")
+        );
+        assert_eq!(
+            normalize_abs_path(Path::new("/nonexistent/a/b/../c.sock")),
+            PathBuf::from("/nonexistent/a/c.sock")
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

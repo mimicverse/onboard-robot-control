@@ -221,7 +221,7 @@ impl BodyFeedback {
         Ok(())
     }
 
-    pub(super) fn available(&self, max_age: Duration, max_span: Duration) -> bool {
+    pub fn available(&self, max_age: Duration, max_span: Duration) -> bool {
         self.interval.available(max_age, max_span)
     }
 

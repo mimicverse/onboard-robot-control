@@ -317,7 +317,8 @@ class World:
         self._has_backlash = bool(backlash_joints)
         self._backlash_joints = backlash_joints
         self._drive = self._new_drive(motor)
-        self.prime(home)
+        self._body_current_a = np.zeros(len(joints), dtype=np.float64)
+        self.prime(home[self._body_axes])
         self._step = 0
 
     @property
@@ -331,11 +332,11 @@ class World:
         rotation = self._data.geom_xmat[geometry.id].reshape(3, 3)
         return self._data.geom_xpos[geometry.id].tolist(), rotation[:, 2].tolist()
 
-    def prime(self, target_rad: np.ndarray) -> None:
-        self._drive.prime_controller(target_position=target_rad[self._body_axes])
+    def prime(self, body_target_rad: np.ndarray) -> None:
+        self._drive.prime_controller(target_position=body_target_rad)
         self._targets.clear()
         if self._delay_steps:
-            self._targets.extend([(None, target_rad.copy())] * self._delay_steps)
+            self._targets.extend([(None, body_target_rad.copy())] * self._delay_steps)
 
     def _new_drive(self, motor: Any) -> MujocoDrive:
         return MujocoDrive(
@@ -433,8 +434,20 @@ class World:
         self._effective_kp = kp
         self._effective_kd = kd
 
-    def disable_torque(self, torque_off: np.ndarray) -> None:
-        self._data.ctrl[self._actuator_ids[torque_off]] = 0.0
+    def disable_torque(
+        self,
+        body_off: np.ndarray,
+        head_off: np.ndarray | None = None,
+    ) -> None:
+        self._data.ctrl[self._actuator_ids[self._body_axes][body_off]] = 0.0
+        self._body_current_a[body_off] = 0.0
+        if head_off is not None and self._head_drive is not None:
+            self._data.ctrl[self._actuator_ids[self._head_axes][head_off]] = 0.0
+
+    def reset_head_drive(self) -> None:
+        """Re-anchor head slew reference to current joint positions without disturbing Body delay state."""
+        if self._head_drive is not None:
+            self._head_drive.reference[:] = self._data.qpos[self._position_ids[self._head_axes]]
 
     def build_reset_pose(
         self,
@@ -466,7 +479,8 @@ class World:
         mujoco.mj_forward(self._model, data)
         home = data.qpos[self._position_ids]
         self._drive.reset()
-        self.prime(home)
+        self._body_current_a[:] = 0.0
+        self.prime(home[self._body_axes])
         if self._head_drive is not None:
             self._head_drive.reference[:] = home[self._head_axes]
         self.verify_reset_pose(expected)
@@ -558,7 +572,7 @@ class World:
         data = self._data
         body = self._body_axes
         feedback = self._drive.read_feedback()
-        applied = self._targets[0][1][body] if self._delay_steps else command
+        applied = self._targets[0][1] if self._delay_steps else command
         self._tracer.record_handoff_step({
             "step": self._step,
             "time_s": data.time,
@@ -566,7 +580,7 @@ class World:
             "joint_velocity_rad_s": data.qvel[self._velocity_ids[body]].copy(),
             "encoder_position_rad": feedback.encoder_position.copy(),
             "encoder_velocity_rad_s": feedback.encoder_velocity.copy(),
-            "latched_target_rad": previous[body].copy(),
+            "latched_target_rad": previous.copy(),
             "next_target_rad": command.copy(),
             "next_applied_target_rad": applied.copy(),
             "at_target_bound": np.any(command[:, None] == limits, axis=1),
@@ -579,50 +593,53 @@ class World:
             step=self._step,
             time_s=self._data.time,
             before=self._target_settings(),
-            queue_before=[(source, target[self._body_axes]) for source, target in self._targets],
+            queue_before=list(self._targets),
             ground_load=self._ground_normal_forces(),
         )
 
     def finish_target_trace(
         self,
         cycle: dict[str, Any] | None,
-        target_rad: np.ndarray,
+        body_target_rad: np.ndarray,
         receiver: bool,
     ) -> None:
         self._tracer.finish_cycle(
             cycle=cycle,
             receiver=receiver,
-            target_rad=target_rad[self._body_axes].copy(),
+            target_rad=body_target_rad.copy(),
             after=self._target_settings(),
-            queue_at_latch=[(source, target[self._body_axes]) for source, target in self._targets],
+            queue_at_latch=list(self._targets),
         )
 
     def advance(
         self,
-        target_rad: np.ndarray,
-        torque_off: np.ndarray,
+        body_target: np.ndarray,
+        body_off: np.ndarray,
         release_stand: bool = False,
         transaction: Any = None,
+        *,
+        head_target: np.ndarray | None = None,
+        head_off: np.ndarray | None = None,
     ) -> None:
-        """Apply the adopted target for one native physics tick."""
+        """Apply adopted body and head targets for one native physics tick."""
         model, data = self._model, self._data
         expected_time = data.time + model.opt.timestep
         if self._delay_steps:
-            self._targets.append((transaction, target_rad.copy()))
-            source, target_rad = self._targets.popleft()
+            self._targets.append((transaction, body_target.copy()))
+            source, body_target = self._targets.popleft()
         else:
             source = transaction
-        body_target = target_rad[self._body_axes]
-        self._drive.update(target_position=body_target)
-        if self._head_drive is not None:
+        telemetry = self._drive.update(target_position=body_target)
+        self._body_current_a = np.where(body_off, 0.0, telemetry.current_a)
+        if self._head_drive is not None and head_target is not None and head_off is not None:
             head = self._head_axes
             data.ctrl[self._actuator_ids[head]] = self._head_drive.update(
-                target_rad[head],
-                torque_off[head],
+                head_target,
+                head_off,
                 data.qpos[self._position_ids[head]],
                 data.qvel[self._velocity_ids[head]],
             )
-        self.disable_torque(torque_off)
+        self.disable_torque(body_off, head_off)
         if release_stand:
             data.eq_active[self._stand] = False
         mujoco.mj_step(model, data)
@@ -672,9 +689,9 @@ class World:
         if not self._has_backlash:
             return None
         feedback = self._drive.read_feedback()
-        head_positions = self._position_ids[self._head_axes]
-        head_velocities = self._velocity_ids[self._head_axes]
-        return (
-            np.concatenate((feedback.encoder_position, self._data.qpos[head_positions])).tolist(),
-            np.concatenate((feedback.encoder_velocity, self._data.qvel[head_velocities])).tolist(),
-        )
+        return feedback.encoder_position.tolist(), feedback.encoder_velocity.tolist()
+
+    def electrical_telemetry(self) -> tuple[list[float | None], list[float | None]]:
+        body_count = self._body_axes.stop
+        vin = float(self._drive_settings.vin)
+        return [vin] * body_count, [float(val) for val in self._body_current_a]

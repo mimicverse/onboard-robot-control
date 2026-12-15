@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 mod body;
+mod gimbal;
 mod motion;
 mod motion_wire;
 mod motion_witness;
@@ -9,17 +10,19 @@ mod observer;
 mod plant;
 mod snapshots;
 mod substep_trace;
+mod teaching;
 
 use onboard_hardware_sdk::joint::{Binding, Joint};
 use onboard_robot_control_assembly as locomotion;
 use onboard_robot_control_runtime::{
     BodyActuation, BodyAssembly, BodyFeedback, BodyPrepareContext, BodyStopConfirmation,
-    BodyStopRead, BodyTrackingPolicy, JointRange, PolicyPreparer, PreparedBody, ReferenceKind,
-    RuntimeHost, SimulationHooks,
+    BodyStopRead, BodyTrackingPolicy, JointRange, PolicyPreparer, PreparedBody, QualifiedPaths,
+    ReferenceKind, RuntimeHost, SimulationHooks,
 };
 use rustix::thread::CpuSet;
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Borrow,
     collections::{BTreeMap, BTreeSet},
     env, fs, io,
     num::NonZeroUsize,
@@ -48,6 +51,8 @@ struct Hardware {
     observer_cpus: Option<Vec<usize>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     head_axes: Option<FrozenAsset>,
+    #[serde(default, skip_serializing)]
+    gimbal_config: Option<PathBuf>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -100,6 +105,8 @@ impl ResetPoses {
 struct RobotPoseOutput {
     socket_path: PathBuf,
     reader_uid: u32,
+    #[serde(default)]
+    extra_reader_uids: Vec<u32>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -116,15 +123,25 @@ enum Attitude {
     SameStep,
 }
 
-fn locomotion_mode<'a, P: std::borrow::Borrow<locomotion::LocomotionProfile>>(
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum PolicyProfile {
+    Teaching { teaching: teaching::TeachingProfile },
+    Locomotion(Box<locomotion::LocomotionProfile>),
+}
+
+fn locomotion_mode<'a, P: Borrow<PolicyProfile>>(
     tracking: &'a BodyTrackingPolicy<P>,
-) -> locomotion::LocomotionMode<'a> {
-    locomotion::LocomotionMode {
+) -> Option<locomotion::LocomotionMode<'a>> {
+    let PolicyProfile::Locomotion(profile) = tracking.policy.borrow() else {
+        return None;
+    };
+    Some(locomotion::LocomotionMode {
         name: &tracking.name,
         period: tracking.period,
         slots: tracking.slots,
-        profile: tracking.policy.borrow(),
-    }
+        profile,
+    })
 }
 
 impl Hardware {
@@ -289,7 +306,7 @@ impl Hardware {
             .get("mode_actuation")
             .and_then(serde_json::Value::as_object)
         {
-            let body = &self.joints[..self.locomotion_axis_count()?];
+            let body = &self.joints;
             for mode in modes.values() {
                 if let Some(targets) = mode.get("entry_targets_rad") {
                     let covered = targets.as_object().is_some_and(|targets| {
@@ -311,6 +328,12 @@ impl Hardware {
                 }
             }
         }
+        if self.gimbal_config.is_some() && self.head_axes.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Simulation gimbal configuration requires head_axes",
+            ));
+        }
         let ranges = self
             .joints
             .iter()
@@ -329,41 +352,29 @@ impl Hardware {
         Ok((self, ranges))
     }
 
-    fn locomotion_axis_count(&self) -> io::Result<usize> {
-        self.joints
-            .len()
-            .checked_sub(if self.head_axes.is_some() { 3 } else { 0 })
-            .filter(|&count| count > 0)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Simulation has no locomotion axes",
-                )
-            })
+    fn read_head_axes(&self) -> io::Result<Option<String>> {
+        let Some(asset) = &self.head_axes else {
+            return Ok(None);
+        };
+        use sha2::{Digest, Sha256};
+        let data = fs::read(locomotion::installed_asset(&asset.path)?)?;
+        if format!("{:x}", Sha256::digest(&data)) != asset.sha256 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The simulation head axes do not match the Profile",
+            ));
+        }
+        String::from_utf8(data).map(Some).map_err(io::Error::other)
     }
 
     fn open_plant(
         &self,
-        robot_pose: Option<(&std::path::Path, u32, &str)>,
+        robot_pose: Option<(&std::path::Path, u32, &[u32], &str)>,
         observer_cpus: Option<CpuSet>,
     ) -> io::Result<(plant::Plant, Option<plant::GroundPlane>)> {
         let initial_path = locomotion::installed_asset(&self.initial_pose.path)?;
         let scene_path = locomotion::installed_asset(&self.scene.path)?;
-        let head = self
-            .head_axes
-            .as_ref()
-            .map(|asset| -> io::Result<String> {
-                use sha2::{Digest, Sha256};
-                let data = fs::read(locomotion::installed_asset(&asset.path)?)?;
-                if format!("{:x}", Sha256::digest(&data)) != asset.sha256 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "The simulation head axes do not match the Profile",
-                    ));
-                }
-                String::from_utf8(data).map_err(io::Error::other)
-            })
-            .transpose()?;
+        let head = self.read_head_axes()?;
         let plant = plant::Plant::open(plant::PlantOpenConfig {
             scene: &scene_path,
             digest: &self.scene.sha256,
@@ -433,11 +444,12 @@ impl Hardware {
             (
                 output.socket_path.as_path(),
                 output.reader_uid,
+                output.extra_reader_uids.as_slice(),
                 run_binding.as_str(),
             )
         });
         let (plant, ground) = self.open_plant(robot_pose, observer_cpus)?;
-        let locomotion_axis_count = self.locomotion_axis_count()?;
+        let gimbal_config = self.gimbal_config;
         let binding = Binding {
             joints: self
                 .joints
@@ -463,7 +475,8 @@ impl Hardware {
                     run_binding.clone(),
                     self.scene.sha256.clone(),
                     self.initial_pose.sha256.clone(),
-                    binding.joints[..locomotion_axis_count]
+                    binding
+                        .joints
                         .iter()
                         .map(|axis| (axis.id, axis.name.clone()))
                         .collect(),
@@ -475,7 +488,8 @@ impl Hardware {
             let provider = motion::Provider::start(motion::ProviderConfig {
                 settings,
                 scene_sha256: self.scene.sha256,
-                joints: binding.joints[..locomotion_axis_count]
+                joints: binding
+                    .joints
                     .iter()
                     .map(|joint| joint.name.clone())
                     .collect(),
@@ -507,6 +521,11 @@ impl Hardware {
         if let Some(trace) = trace {
             body.enable_substep_trace(trace)?;
         }
+        if let Some(gimbal_path) = gimbal_config {
+            let bridge = body.head_gimbal_bridge();
+            let host = gimbal::EmbeddedGimbal::spawn(gimbal_path, bridge, deadline)?;
+            body.attach_gimbal_host(host);
+        }
         Ok((body, provider))
     }
 }
@@ -524,26 +543,37 @@ fn main() -> io::Result<()> {
             .ok_or(io::ErrorKind::InvalidInput)?;
         let mut selected = onboard_robot_control_runtime::body_policy::<
             Hardware,
-            locomotion::LocomotionProfile,
+            PolicyProfile,
             locomotion::Setup<Attitude>,
         >(&fs::read(config)?, mode)?;
         selected.body.verify_run_binding(&selected.binding)?;
-        selected.body.bind_mode_actuation(
-            &selected.modes,
-            std::iter::once((mode, &selected.policy)).chain(
+        let locomotion_policies = std::iter::once((mode, &selected.policy))
+            .chain(
                 selected
                     .peers
                     .iter()
                     .map(|peer| (peer.name.as_str(), &peer.policy)),
-            ),
-        )?;
+            )
+            .filter_map(|(name, policy)| match policy {
+                PolicyProfile::Locomotion(profile) => Some((name, profile.as_ref())),
+                PolicyProfile::Teaching { .. } => None,
+            })
+            .collect::<Vec<_>>();
+        selected
+            .body
+            .bind_mode_actuation(&selected.modes, locomotion_policies)?;
         let stop = selected.protection.stop_confirmation();
         if action == "check-world" {
             let (body, _) = selected.body.prepare()?;
             let (plant, _) = body.open_plant(None, None)?;
             return Hardware::qualify_stop_timestep(stop, plant.timestep);
         }
-        let policy = selected.policy;
+        let PolicyProfile::Locomotion(policy) = selected.policy else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Policy qualification requires a locomotion mode",
+            ));
+        };
         selected.body.qualify_stop(stop)?;
         let setup = selected
             .policy_setup
@@ -560,12 +590,11 @@ fn main() -> io::Result<()> {
         }
         let receipt_capacity = selected.body.receipt_capacity;
         let hardware = serde_json::to_value(&selected.body).map_err(io::Error::other)?;
-        let locomotion_axis_count = selected.body.locomotion_axis_count()?;
         let (_, joints) = selected.body.prepare()?;
         let peers = selected
             .peers
             .iter()
-            .map(locomotion_mode)
+            .filter_map(locomotion_mode)
             .collect::<Vec<_>>();
         let policy = locomotion::LocomotionMode {
             name: mode,
@@ -579,13 +608,7 @@ fn main() -> io::Result<()> {
             selected.period,
             selected.slots,
             receipt_capacity,
-            policy.check(
-                &peers,
-                &setup,
-                &joints[..locomotion_axis_count],
-                &selected.protection,
-                hardware,
-            )?,
+            policy.check(&peers, &setup, &joints, &selected.protection, hardware)?,
         );
     }
     let substep_trace = env::var_os("ONBOARD_SIMULATION_SUBSTEP_TRACE").map(PathBuf::from);
@@ -619,31 +642,40 @@ impl BodyAssembly for SimulationAssembly {
     type Input = Hardware;
     type Prepared = PreparedSimulation;
     type Backend = body::Body;
-    type Policy = locomotion::LocomotionProfile;
+    type Policy = PolicyProfile;
     type Setup = locomotion::Setup<Attitude>;
     type BodySource = onboard_robot_control_runtime::NoBodySource;
 
-    fn validate_endpoints(hardware: &Hardware, reserved: &BTreeSet<PathBuf>) -> io::Result<()> {
-        if hardware.motion.as_ref().is_some_and(|settings| {
-            !settings.socket_path.is_absolute() || reserved.contains(&settings.socket_path)
-        }) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
+    fn standby_feedback(&self) -> bool {
+        true
+    }
+
+    fn validate_paths(hardware: &Hardware, paths: &QualifiedPaths) -> io::Result<()> {
+        let mut body_paths = paths.clone();
+        if let Some(settings) = &hardware.motion {
+            body_paths.insert_extra(
+                &settings.socket_path,
                 "MuJoCo motion requires a distinct absolute socket path",
-            ));
+            )?;
         }
-        if let Some(output) = &hardware.robot_pose
-            && (!output.socket_path.is_absolute()
-                || reserved.contains(&output.socket_path)
-                || hardware
-                    .motion
-                    .as_ref()
-                    .is_some_and(|motion| motion.socket_path == output.socket_path))
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
+        if let Some(output) = &hardware.robot_pose {
+            body_paths.insert_extra(
+                &output.socket_path,
                 "MuJoCo robot pose requires a distinct absolute socket path",
-            ));
+            )?;
+        }
+        if let Some(gimbal_path) = &hardware.gimbal_config {
+            body_paths.insert_extra(
+                gimbal_path,
+                "Simulation gimbal configuration requires a distinct absolute path",
+            )?;
+            let head_json = hardware.read_head_axes()?.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Simulation gimbal configuration requires head_axes",
+                )
+            })?;
+            gimbal::qualify_config_file(gimbal_path, &body_paths, &head_json)?;
         }
         Ok(())
     }
@@ -653,45 +685,66 @@ impl BodyAssembly for SimulationAssembly {
         mut hardware: Hardware,
         context: BodyPrepareContext<'_, Self::Policy>,
     ) -> io::Result<PreparedBody<Self::Prepared>> {
-        let BodyPrepareContext::Motion {
-            binding,
-            stop_confirmation,
-            feedback_limit_margin_rad,
-            modes,
-            policies,
-            ..
-        } = context
-        else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "MuJoCo simulation requires a motion Body authority",
-            ));
-        };
-        hardware.verify_run_binding(binding)?;
-        hardware.bind_mode_actuation(
-            &modes,
-            policies
-                .iter()
-                .map(|mode| (mode.name.as_str(), mode.policy)),
-        )?;
-        hardware.qualify_stop(stop_confirmation)?;
-        let observation_period = policies.iter().fold(hardware.period, |period, mode| {
-            period.min(mode.policy.max_observation_age() / 2)
-        });
-        let (body, joints) = hardware.prepare()?;
-        if !policies.is_empty() {
-            let locomotion_axis_count = body.locomotion_axis_count()?;
-            self.body_layout = joints[..locomotion_axis_count].to_vec();
-        }
-        Ok(PreparedBody {
-            hardware: PreparedSimulation {
-                hardware: body,
-                binding: binding.to_owned(),
-                observation_period,
+        match context {
+            BodyPrepareContext::ObservationOnly { binding, .. } => {
+                if hardware.motion.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Observation-only simulation does not support motion evidence",
+                    ));
+                }
+                let observation_period = hardware.period;
+                let (body, joints) = hardware.prepare()?;
+                Ok(PreparedBody {
+                    hardware: PreparedSimulation {
+                        hardware: body,
+                        binding: binding.to_owned(),
+                        observation_period,
+                        feedback_limit_margin_rad: 0.0,
+                    },
+                    joints,
+                })
+            }
+            BodyPrepareContext::Motion {
+                binding,
+                stop_confirmation,
                 feedback_limit_margin_rad,
-            },
-            joints,
-        })
+                modes,
+                policies,
+                ..
+            } => {
+                hardware.verify_run_binding(binding)?;
+                let locomotion_policies = policies
+                    .iter()
+                    .filter_map(|mode| match mode.policy {
+                        PolicyProfile::Locomotion(profile) => {
+                            Some((mode.name.as_str(), profile.as_ref()))
+                        }
+                        PolicyProfile::Teaching { .. } => None,
+                    })
+                    .collect::<Vec<_>>();
+                hardware.bind_mode_actuation(&modes, locomotion_policies.iter().copied())?;
+                hardware.qualify_stop(stop_confirmation)?;
+                let observation_period = locomotion_policies
+                    .iter()
+                    .fold(hardware.period, |period, (_, policy)| {
+                        period.min(policy.max_observation_age() / 2)
+                    });
+                let (body, joints) = hardware.prepare()?;
+                if !locomotion_policies.is_empty() {
+                    self.body_layout = joints.clone();
+                }
+                Ok(PreparedBody {
+                    hardware: PreparedSimulation {
+                        hardware: body,
+                        binding: binding.to_owned(),
+                        observation_period,
+                        feedback_limit_margin_rad,
+                    },
+                    joints,
+                })
+            }
+        }
     }
 
     fn open_body(
@@ -716,7 +769,10 @@ impl BodyAssembly for SimulationAssembly {
     }
 
     fn classify_policy(&self, policy: &Self::Policy) -> (ReferenceKind, bool) {
-        (policy.reference_kind(), true)
+        match policy {
+            PolicyProfile::Teaching { .. } => (ReferenceKind::Playback, false),
+            PolicyProfile::Locomotion(policy) => (policy.reference_kind(), true),
+        }
     }
 
     fn prepare_policies(
@@ -725,31 +781,49 @@ impl BodyAssembly for SimulationAssembly {
         deadline: Instant,
         policies: &[BodyTrackingPolicy<&Self::Policy>],
     ) -> io::Result<PolicyPreparer<Self::Policy>> {
-        let inputs = setup.ok_or_else(locomotion::missing_setup)?.prepare(
-            deadline,
-            |Attitude::SameStep, tolerance| {
-                let feedback = BodyFeedback::new(tolerance)?;
-                self.body = Some(feedback.clone());
-                Ok(feedback)
-            },
-        )?;
-        let layout = std::mem::take(&mut self.body_layout);
-        let modes = policies.iter().map(locomotion_mode).collect::<Vec<_>>();
-        let mut loaded: BTreeMap<_, _> = inputs
-            .load_modes(&modes, &layout, deadline)?
-            .into_iter()
-            .map(|(name, policy)| (name, Arc::new(policy)))
-            .collect();
-        self.entry_policies = loaded.clone();
+        let modes = policies
+            .iter()
+            .filter_map(locomotion_mode)
+            .collect::<Vec<_>>();
+        let (inputs, mut loaded) = if modes.is_empty() {
+            if setup.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Locomotion policy setup requires at least one locomotion mode",
+                ));
+            }
+            (None, BTreeMap::new())
+        } else {
+            let inputs = setup.ok_or_else(locomotion::missing_setup)?.prepare(
+                deadline,
+                |Attitude::SameStep, tolerance| {
+                    let feedback = BodyFeedback::new(tolerance)?;
+                    self.body = Some(feedback.clone());
+                    Ok(feedback)
+                },
+            )?;
+            let layout = std::mem::take(&mut self.body_layout);
+            let loaded: BTreeMap<_, _> = inputs
+                .load_modes(&modes, &layout, deadline)?
+                .into_iter()
+                .map(|(name, policy)| (name, Arc::new(policy)))
+                .collect();
+            self.entry_policies = loaded.clone();
+            (Some(inputs), loaded)
+        };
         Ok(Box::new(
-            move |name: &str, policy: locomotion::LocomotionProfile| {
-                let walk = loaded.remove(name).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "Locomotion mode was not loaded",
-                    )
-                })?;
-                policy.prepare(&inputs, walk)
+            move |name: &str, policy: PolicyProfile| match policy {
+                PolicyProfile::Teaching { teaching } => Ok(teaching.prepare()),
+                PolicyProfile::Locomotion(policy) => {
+                    let inputs = inputs.as_ref().ok_or_else(locomotion::missing_setup)?;
+                    let walk = loaded.remove(name).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "Locomotion mode was not loaded",
+                        )
+                    })?;
+                    policy.prepare(inputs, walk)
+                }
             },
         ))
     }
@@ -772,11 +846,10 @@ impl BodyAssembly for SimulationAssembly {
 mod tests {
     use super::*;
 
-    #[test]
-    fn hardware_qualification_serialization_ignores_observer_cpus() {
-        let make_hardware = |observer_cpus| Hardware {
+    fn sample_hardware(base: &std::path::Path) -> Hardware {
+        Hardware {
             scene: FrozenAsset {
-                path: PathBuf::from("/tmp/scene.xml"),
+                path: base.join("scene.xml"),
                 sha256: "a".repeat(64),
             },
             scenario: serde_json::json!({ "actuator": "sampled_pd_motor" }),
@@ -789,21 +862,93 @@ mod tests {
                 limits_rad: [-1.0, 1.0],
             }],
             initial_pose: FrozenAsset {
-                path: PathBuf::from("/tmp/initial.json"),
+                path: base.join("initial.json"),
                 sha256: "b".repeat(64),
             },
             reset_poses: BTreeMap::new(),
             motion: None,
-            observer_cpus,
+            observer_cpus: None,
             head_axes: None,
+            gimbal_config: None,
+        }
+    }
+
+    #[test]
+    fn hardware_qualification_serialization_ignores_observer_cpus_and_gimbal_config() {
+        let base = std::path::Path::new("/tmp");
+        let base_bytes = serde_json::to_vec(&sample_hardware(base)).unwrap();
+        let mut with_cpus = sample_hardware(base);
+        with_cpus.observer_cpus = Some(vec![0, 1]);
+        assert_eq!(base_bytes, serde_json::to_vec(&with_cpus).unwrap());
+        let mut with_gimbal = sample_hardware(base);
+        with_gimbal.gimbal_config = Some(base.join("gimbal.json"));
+        assert_eq!(base_bytes, serde_json::to_vec(&with_gimbal).unwrap());
+    }
+
+    #[test]
+    fn observation_only_prepare_body_preserves_configured_run_binding() {
+        let mut assembly = SimulationAssembly {
+            body: None,
+            body_layout: Vec::new(),
+            entry_policies: BTreeMap::new(),
+            _motion_provider: None,
+            substep_trace: None,
         };
-        let without_cpus = serde_json::to_vec(&make_hardware(None)).unwrap();
-        let with_cpus = serde_json::to_vec(&make_hardware(Some(vec![0, 1]))).unwrap();
-        assert_eq!(without_cpus, with_cpus);
-        assert!(
-            !std::str::from_utf8(&with_cpus)
-                .unwrap()
-                .contains("observer_cpus")
+        let prepared = assembly
+            .prepare_body(
+                sample_hardware(std::path::Path::new("/tmp")),
+                BodyPrepareContext::ObservationOnly {
+                    binding: "custom-sim-run/42",
+                    timing: onboard_robot_control_runtime::BodyStandbyTiming {
+                        read_budget: Duration::from_millis(35),
+                        max_sample_span: Duration::from_millis(5),
+                    },
+                },
+            )
+            .expect("ObservationOnly prepare_body must succeed");
+        assert_eq!(prepared.hardware.binding, "custom-sim-run/42");
+    }
+
+    #[test]
+    fn validate_paths_rejects_gimbal_config_alias_with_motion_and_robot_pose() {
+        let dir = std::env::temp_dir().join(format!("sim-main-validate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut hardware = sample_hardware(&dir);
+        hardware.robot_pose = Some(RobotPoseOutput {
+            socket_path: dir.join("pose.sock"),
+            reader_uid: 1000,
+            extra_reader_uids: Vec::new(),
+        });
+        hardware.motion = Some(
+            serde_json::from_value(serde_json::json!({
+                "socket_path": dir.join("motion.sock"),
+                "client_uid": 1000,
+                "run_binding": "sim-run",
+                "bindings": {},
+                "machine": "sim",
+                "reference_frame": "world",
+                "reference_point": "base",
+                "calibration_version": "1",
+                "calibration_sha256": "c".repeat(64),
+                "max_age_ms": 500,
+                "io_timeout": {"secs": 1, "nanos": 0}
+            }))
+            .unwrap(),
         );
+        hardware.head_axes = Some(FrozenAsset {
+            path: dir.join("head.json"),
+            sha256: "c".repeat(64),
+        });
+        let paths = QualifiedPaths {
+            runtime_directory: dir.join("rt"),
+            persistent_directory: dir.join("st"),
+            files: BTreeSet::new(),
+        };
+        hardware.gimbal_config = Some(dir.join("sub").join("..").join("motion.sock"));
+        assert!(SimulationAssembly::validate_paths(&hardware, &paths).is_err());
+        hardware.gimbal_config = Some(dir.join("sub").join("..").join("pose.sock"));
+        assert!(SimulationAssembly::validate_paths(&hardware, &paths).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
