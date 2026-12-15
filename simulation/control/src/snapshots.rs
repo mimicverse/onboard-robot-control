@@ -15,7 +15,7 @@ use rustix::{
 };
 use serde::Serialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     os::fd::OwnedFd,
     path::Path,
@@ -43,6 +43,7 @@ pub struct Frame {
 
 pub struct RobotReader {
     pub uid: u32,
+    pub extra_uids: BTreeSet<u32>,
     pub binding: String,
     pub joints: Vec<String>,
 }
@@ -92,7 +93,7 @@ impl SnapshotSource {
             Err(error) => return Err(error),
         }
         bind(&listener, &SocketAddrUnix::new(path)?)?;
-        listen(&listener, 1)?;
+        listen(&listener, 8)?;
         let feed = Arc::new(Feed {
             latest: ArcSwap::from_pointee(initial),
             robot,
@@ -156,7 +157,9 @@ impl Feed {
     }
 
     fn serve_peer(&self, peer: OwnedFd) -> io::Result<()> {
-        if socket_peercred(&peer)?.uid.as_raw() != self.robot.uid {
+        let peer_uid = socket_peercred(&peer)?.uid.as_raw();
+        let is_primary = peer_uid == self.robot.uid;
+        if !is_primary && !self.robot.extra_uids.contains(&peer_uid) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         set_socket_timeout(&peer, Timeout::Recv, Some(PEER_TIMEOUT))?;
@@ -165,7 +168,7 @@ impl Feed {
         while !self.stopping.load(Ordering::Acquire) {
             match recv(&peer, request.as_mut_slice(), RecvFlags::empty()) {
                 Ok((_, 1)) if request[0] == 2 => return self.robot_pose(&peer),
-                Ok((_, 1)) if request[0] == 3 => {
+                Ok((_, 1)) if request[0] == 3 && is_primary => {
                     let report = {
                         let status = self.observations.read().unwrap();
                         let read = status.as_ref().ok_or(io::ErrorKind::WouldBlock)?;

@@ -26,8 +26,6 @@ pub trait BodyDynamics<B: Device>: Send + Sync + 'static {
 
     fn observations(&self, body: &B) -> SimulationObservations;
 
-    fn refresh_standby_body(&self, body: &mut B) -> bool;
-
     fn reset_idle(
         &self,
         body: &mut B,
@@ -48,7 +46,7 @@ pub trait BodyDynamics<B: Device>: Send + Sync + 'static {
 
 pub struct SimulationObservationCallbacks {
     pub status: Box<dyn Fn() -> io::Result<ManagementReport> + Send + Sync>,
-    pub refresh_standby_body: Box<dyn Fn() -> bool + Send + Sync>,
+    pub in_standby: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
 pub type SimulationObservations = Arc<RwLock<Option<SimulationObservationCallbacks>>>;
@@ -277,24 +275,17 @@ impl<B: Device> Core<B> {
     pub fn publish_simulation_observations(self: &Arc<Self>) {
         if let Some(observations) = &self.simulation_observations.0 {
             let core = Arc::downgrade(self);
-            let refresh_core = core.clone();
+            let standby_core = core.clone();
             *observations.write().unwrap() = Some(SimulationObservationCallbacks {
                 status: Box::new(move || {
                     core.upgrade()
                         .map(|core| core.management_status())
                         .ok_or_else(|| io::ErrorKind::BrokenPipe.into())
                 }),
-                refresh_standby_body: Box::new(move || {
-                    refresh_core.upgrade().is_some_and(|core| {
-                        let Ok(mut body) = core.ordinary.try_lock() else {
-                            return false;
-                        };
-                        core.managed_state() == api::ManagedState::Standby
-                            && core
-                                .body_dynamics
-                                .as_ref()
-                                .is_some_and(|dynamics| dynamics.refresh_standby_body(&mut body))
-                    })
+                in_standby: Box::new(move || {
+                    standby_core
+                        .upgrade()
+                        .is_some_and(|core| core.managed_state() == api::ManagedState::Standby)
                 }),
             });
         }

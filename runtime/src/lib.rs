@@ -19,12 +19,14 @@ pub use body_policy::{
     BodyFeedback, BodyObservationLimits, BodyPolicy, JointPositionCondition, LocomotionReference,
     MissingCandidate, PlaybackJoint, PolicyEvaluation, PrefixEvidence, WalkAcceleration,
 };
+pub use config::QualifiedPaths;
 use config::{
     BodyDevice, BodyHostControl, BodyModeInput, Config, Control, HostControl, ObserverBodyFeedback,
     SkillDispatch, StandbySampling,
 };
 use endpoint::{Endpoint, Listeners};
 use onboard_hardware_sdk::{gimbal, joint::Control as JointControl};
+pub use onboard_robot_control_core::bracket_clock_anchor;
 pub use onboard_robot_control_core::{
     BodyActuation, BodyHandbackNotice, BodyStopConfirmation, BodyStopRead, BodyStopTime,
     CommitPoweredHandoff, GimbalBody, HANDOFF_MAX_STEP_RAD, HandoffObservation,
@@ -119,7 +121,10 @@ pub enum BodyPrepareContext<'a, Policy> {
         standby: Option<BodyStandbyTiming>,
         feedback_retention_capacity: usize,
     },
-    ObservationOnly(BodyStandbyTiming),
+    ObservationOnly {
+        binding: &'a str,
+        timing: BodyStandbyTiming,
+    },
 }
 
 /// Prepared Body hardware together with its validated joint ranges in device order.
@@ -146,6 +151,10 @@ pub trait BodyAssembly {
 
     fn validate_endpoints(_input: &Self::Input, _reserved: &BTreeSet<PathBuf>) -> io::Result<()> {
         Ok(())
+    }
+
+    fn validate_paths(input: &Self::Input, paths: &QualifiedPaths) -> io::Result<()> {
+        Self::validate_endpoints(input, &paths.reserved())
     }
 
     fn validate_body_source(
@@ -311,49 +320,122 @@ pub struct RuntimeHost<'a> {
     allow_shared_role_uid: bool,
 }
 
+#[derive(Default)]
+struct ShutdownState {
+    requested: bool,
+    published: bool,
+    exited: bool,
+}
+
+#[derive(Default)]
+struct ShutdownInner {
+    state: Mutex<ShutdownState>,
+    changed: Condvar,
+}
+
+impl ShutdownInner {
+    fn request(&self) {
+        self.state.lock().unwrap().requested = true;
+        self.changed.notify_all();
+    }
+}
+
 /// A persistent shutdown notification shared by the bindings of one host.
 #[derive(Default)]
 pub struct RuntimeShutdown {
-    requested: Mutex<bool>,
-    changed: Condvar,
+    inner: Arc<ShutdownInner>,
 }
 
 impl RuntimeShutdown {
     /// Wake all bindings and prevent later bindings from publishing listeners.
     pub fn request(&self) {
-        *self.requested.lock().unwrap() = true;
-        self.changed.notify_all();
+        self.inner.request();
+    }
+
+    fn request_callback(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let inner = Arc::clone(&self.inner);
+        Arc::new(move || inner.request())
+    }
+
+    fn wait_until(&self, deadline: Instant, done: impl Fn(&ShutdownState) -> bool) -> bool {
+        let mut state = self.inner.state.lock().unwrap();
+        while !done(&state) {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            let (guard, timeout) = self.inner.changed.wait_timeout(state, remaining).unwrap();
+            state = guard;
+            if timeout.timed_out() {
+                break;
+            }
+        }
+        done(&state)
+    }
+
+    /// Block until an embedded binding has published its listeners, exited, or timed out.
+    ///
+    /// Returns `true` only when the binding published its listeners while shutdown
+    /// was not yet requested.
+    pub fn wait_published(&self, deadline: Instant) -> bool {
+        self.wait_until(deadline, |s| s.published || s.requested || s.exited);
+        let state = self.inner.state.lock().unwrap();
+        state.published && !state.requested && !state.exited
+    }
+
+    /// Block until an embedded binding has exited or the deadline expires.
+    pub fn wait_exited(&self, deadline: Instant) -> bool {
+        self.wait_until(deadline, |s| s.exited)
+    }
+
+    fn mark_exited(&self) {
+        self.inner.state.lock().unwrap().exited = true;
+        self.inner.changed.notify_all();
     }
 
     fn requested(&self) -> bool {
-        *self.requested.lock().unwrap()
+        self.inner.state.lock().unwrap().requested
     }
 
     fn start(&self, listeners: &Listeners) -> bool {
-        let requested = self.requested.lock().unwrap();
-        if *requested {
+        let mut state = self.inner.state.lock().unwrap();
+        if state.requested {
             return false;
         }
         listeners.start();
+        state.published = true;
+        self.inner.changed.notify_all();
         true
     }
 
     fn wait(&self) {
         drop(
-            self.changed
-                .wait_while(self.requested.lock().unwrap(), |requested| !*requested)
+            self.inner
+                .changed
+                .wait_while(self.inner.state.lock().unwrap(), |state| !state.requested)
                 .unwrap(),
         );
     }
 
     fn wait_for_request(&self, duration: Duration) -> bool {
-        let (requested, _) = self
+        let (state, _) = self
+            .inner
             .changed
-            .wait_timeout_while(self.requested.lock().unwrap(), duration, |requested| {
-                !*requested
+            .wait_timeout_while(self.inner.state.lock().unwrap(), duration, |state| {
+                !state.requested
             })
             .unwrap();
-        *requested
+        state.requested
+    }
+}
+
+struct EmbeddedExitGuard<'a>(&'a RuntimeShutdown);
+
+impl Drop for EmbeddedExitGuard<'_> {
+    fn drop(&mut self) {
+        self.0.mark_exited();
     }
 }
 
@@ -397,12 +479,12 @@ impl<'a> RuntimeHost<'a> {
         let can_settle_cancel = body_handback.is_some() || hooks.has_cancel_reset();
         run_device(
             launch,
-            A::validate_endpoints,
+            A::validate_paths,
             standby_feedback,
             move |input,
                   control: BodyHostControl<A::Policy, A::Setup, A::BodySource>,
                   dispatch,
-                  reserved,
+                  paths,
                   body_observations,
                   feedback_retention_capacity,
                   settlement_only,
@@ -427,10 +509,15 @@ impl<'a> RuntimeHost<'a> {
                         let timing = control.timing(settings)?;
                         control.validate_body_feedback(body_observations)?;
                         if let Some(body) = &control.body_feedback {
-                            A::validate_body_source(&body.source, reserved)?;
+                            A::validate_body_source(&body.source, &paths.reserved())?;
                         }
-                        let prepared = assembly
-                            .prepare_body(input, BodyPrepareContext::ObservationOnly(timing))?;
+                        let prepared = assembly.prepare_body(
+                            input,
+                            BodyPrepareContext::ObservationOnly {
+                                binding: &control.identity,
+                                timing,
+                            },
+                        )?;
                         return Ok((
                             assembly,
                             prepared.hardware,
@@ -534,7 +621,7 @@ impl<'a> RuntimeHost<'a> {
         )
     }
 
-    fn run_gimbal_with_body<Input, Backend>(
+    pub fn run_gimbal_with_body<Input, Backend>(
         self,
         validate_endpoints: impl FnOnce(&Input, &BTreeSet<PathBuf>) -> io::Result<()>,
         qualify_hardware: impl FnOnce(&Input) -> io::Result<()>,
@@ -546,18 +633,19 @@ impl<'a> RuntimeHost<'a> {
         Backend: gimbal::Control + Send + 'static,
         Backend::Fence: 'static,
     {
+        let allow_shared_role_uid = self.allow_shared_role_uid;
         run_device(
             self.launch,
-            validate_endpoints,
+            |input, paths| validate_endpoints(input, &paths.reserved()),
             false,
-            |input,
-             control: config::Control<config::GimbalModeInput, config::GimbalResource>,
-             dispatch,
-             _,
-             body_observations,
-             _,
-             _,
-             _| {
+            move |input,
+                  control: config::GimbalControl,
+                  dispatch,
+                  _,
+                  body_observations,
+                  _,
+                  _,
+                  _| {
                 if body_observations {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -565,8 +653,11 @@ impl<'a> RuntimeHost<'a> {
                     ));
                 }
                 qualify_hardware(&input)?;
-                let control =
-                    control.qualify_gimbal(dispatch, |age| qualify_report_age(&input, age))?;
+                let control = control.qualify_gimbal(
+                    dispatch,
+                    |age| qualify_report_age(&input, age),
+                    allow_shared_role_uid,
+                )?;
                 Ok((input, control))
             },
             move |(input, control), ledger, startup| {
@@ -577,6 +668,58 @@ impl<'a> RuntimeHost<'a> {
                 })
             },
         )
+    }
+
+    /// Cold-validate an embedded Gimbal profile (runtime, control, hardware,
+    /// retention bounds, and service timing) without starting listeners.
+    #[cfg(feature = "simulation")]
+    pub fn qualify_gimbal_with_body<Input>(
+        self,
+        service_timing: gimbal::ServiceTiming,
+        qualify_hardware: impl FnOnce(&Input) -> io::Result<()>,
+        qualify_report_age: impl Fn(&Input, Duration) -> io::Result<()>,
+    ) -> io::Result<QualifiedPaths>
+    where
+        Input: DeserializeOwned,
+    {
+        let Launch::Embedded { profile, .. } = self.launch else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "qualify_gimbal_with_body requires an embedded RuntimeHost",
+            ));
+        };
+        let bytes = fs::read(profile)?;
+        let config: Config<Input, config::GimbalControl> = Config::decode(&bytes)?;
+        if config.standby_sampling()?.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "this host does not supply standby Body feedback",
+            ));
+        }
+        if config
+            .sockets
+            .observations
+            .iter()
+            .any(|row| row.body_feedback)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "body observation requires a Body binding",
+            ));
+        }
+        let _ = config.max_retained_feedback_batches()?;
+        let paths = config.validate_profile()?;
+        qualify_hardware(&config.hardware)?;
+        let qualified = config
+            .control
+            .qualify_gimbal(
+                &[],
+                |age| qualify_report_age(&config.hardware, age),
+                self.allow_shared_role_uid,
+            )?
+            .bind();
+        onboard_robot_control_core::validate_gimbal_service_timing(&qualified, service_timing)?;
+        Ok(paths)
     }
 }
 
@@ -653,13 +796,13 @@ impl ServeMode {
 
 fn run_device<Input, C, Qualified, Backend>(
     launch: Launch<'_>,
-    validate_endpoints: impl FnOnce(&Input, &BTreeSet<PathBuf>) -> io::Result<()>,
+    validate_paths: impl FnOnce(&Input, &QualifiedPaths) -> io::Result<()>,
     allow_standby_feedback: bool,
     qualify: impl FnOnce(
         Input,
         C,
         &[SkillDispatch],
-        &BTreeSet<PathBuf>,
+        &QualifiedPaths,
         bool,
         usize,
         bool,
@@ -706,6 +849,10 @@ where
             Supervision::Embedded(shutdown),
         ),
     };
+    let _embedded_exit = match supervision {
+        Supervision::Embedded(shutdown) => Some(EmbeddedExitGuard(shutdown)),
+        Supervision::Process(_) => None,
+    };
     let bytes = fs::read(profile)?;
     let mut config: Config<Input, C> = Config::decode(&bytes)?;
     let standby = config.standby_sampling()?;
@@ -734,7 +881,7 @@ where
                 .ok_or_else(|| io::Error::other("startup budget exceeds the monotonic clock"))?;
             config.validate_profile()?;
             let paths = config.validate_host_paths(supervision.notify_socket().is_some())?;
-            validate_endpoints(&config.hardware, &paths)?;
+            validate_paths(&config.hardware, &paths)?;
             return serve(
                 config,
                 &profile_sha256(),
@@ -766,9 +913,7 @@ where
             };
             let paths = config.validate_profile()?;
             let observation_only = config.control.observation_only();
-            if observation_only {
-                validate_endpoints(&config.hardware, &paths)?;
-            }
+            validate_paths(&config.hardware, &paths)?;
             dispatch.retain(|request| request.socket_path == config.sockets.skill);
             qualify(
                 config.hardware,
@@ -961,8 +1106,18 @@ where
     let mut drained = false;
     let mut shutdown_deadline = None;
     let mut sampler = standby_sampling.map(|settings| StandbySampler::spawn(&core, settings));
+    let on_listener_fatal: Arc<dyn Fn() + Send + Sync> = match &supervision {
+        ActiveSupervision::Embedded(shutdown) => shutdown.request_callback(),
+        ActiveSupervision::Process { .. } => Arc::new(|| {
+            // SAFETY: stop_signals() masked SIGTERM so sigwait on the main thread
+            // wakes cleanly and runs the full shutdown drain.
+            unsafe {
+                let _ = libc::kill(libc::getpid(), libc::SIGTERM);
+            }
+        }),
+    };
     let served = thread::scope(|scope| {
-        let listeners = Listeners::new()?;
+        let listeners = Listeners::new(on_listener_fatal)?;
         if let Some((control, skill)) = &commands {
             let direct_core = Arc::clone(&core);
             listeners.accept(scope, control, max_connections, move |peer| {
@@ -1099,7 +1254,9 @@ where
         } else {
             Ok(())
         };
-        serving.and(sampler_result)
+        serving
+            .and(sampler_result)
+            .and_then(|()| listeners.take_fatal().map_or(Ok(()), Err))
     });
     let workers = match (drained, shutdown_deadline) {
         (true, Some(deadline)) => core.join_workers_before(deadline),
@@ -1422,5 +1579,16 @@ mod shutdown_tests {
         let (flag, cv) = &*release;
         *flag.lock().unwrap() = true;
         cv.notify_all();
+    }
+
+    #[test]
+    fn runtime_shutdown_wait_exited_and_request_callback_wake_cleanly() {
+        let shutdown = RuntimeShutdown::default();
+        assert!(!shutdown.wait_exited(Instant::now() + Duration::from_millis(15)));
+        let callback = shutdown.request_callback();
+        callback();
+        assert!(shutdown.requested());
+        shutdown.mark_exited();
+        assert!(shutdown.wait_exited(Instant::now() + Duration::from_secs(1)));
     }
 }

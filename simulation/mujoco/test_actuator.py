@@ -192,7 +192,7 @@ class ActuatorTest(unittest.TestCase):
         head_acts = world._actuator_ids[world._head_axes]
         body_act = int(world._actuator_ids[world._body_axes][0])
         np.testing.assert_allclose(world._model.actuator_forcerange[head_acts], [[-0.18, 0.18]] * 3)
-        world.select_actuation({"kp_gain": 8, "kd_gain": 5, "vin": 7.4, "delay_steps": 0}, np.zeros(4))
+        world.select_actuation({"kp_gain": 8, "kd_gain": 5, "vin": 7.4, "delay_steps": 0}, np.zeros(1))
         np.testing.assert_allclose(world._model.actuator_forcerange[head_acts], [[-0.18, 0.18]] * 3)
         self.assertGreater(float(world._model.actuator_forcerange[body_act, 1]), 1.0)
 
@@ -433,6 +433,282 @@ class ActuatorTest(unittest.TestCase):
             {"support_geoms": ["foot_geom"], "ccd_iterations": 100, "multi_ccd": True}
         )
         self.assertEqual(world._active_support_geoms, {world._contact_geoms["foot_geom"]})
+
+    def test_preview_manifest_emits_and_validates_gimbal_joints(self) -> None:
+        from simulation.mujoco.scene_assets import Scene
+
+        urdf = b"""
+        <robot name="tiny">
+          <link name="base"/>
+          <link name="leg"/>
+          <link name="head_p"/>
+          <link name="head_y"/>
+          <link name="head_r"/>
+          <joint name="leg_joint" type="revolute">
+            <parent link="base"/><child link="leg"/>
+          </joint>
+          <joint name="head_pitch" type="revolute">
+            <parent link="base"/><child link="head_p"/>
+          </joint>
+          <joint name="head_yaw" type="revolute">
+            <parent link="head_p"/><child link="head_y"/>
+          </joint>
+          <joint name="head_roll" type="revolute">
+            <parent link="head_y"/><child link="head_r"/>
+          </joint>
+        </robot>
+        """
+        scene = Scene(
+            joint_order=("leg_joint",),
+            simulation={"gimbal_joints": ["head_pitch", "head_yaw", "head_roll"]},
+            actuator_parameters={},
+            _files={"urdf/robot.urdf": urdf},
+        )
+        all_joints = ["leg_joint", "head_pitch", "head_yaw", "head_roll"]
+        without = scene.preview_manifest("assets", "sim/test", all_joints)
+        self.assertNotIn("gimbal_joints", without)
+        with_gimbal = scene.preview_manifest(
+            "assets",
+            "sim/test",
+            all_joints,
+            gimbal_joints=("head_pitch", "head_yaw", "head_roll"),
+        )
+        self.assertEqual(
+            with_gimbal["gimbal_joints"],
+            ["head_pitch", "head_yaw", "head_roll"],
+        )
+        with self.assertRaises(ValueError):
+            scene.preview_manifest("assets", "sim/test", ["leg_joint"], gimbal_joints=("head_pitch",))
+        with self.assertRaises(ValueError):
+            scene.preview_manifest(
+                "assets",
+                "sim/test",
+                all_joints,
+                gimbal_joints=("head_pitch", "head_pitch"),
+            )
+
+    def test_plant_separates_body_and_head_gimbal_channels(self) -> None:
+        import hashlib
+        import json
+        import struct
+        import tempfile
+        from pathlib import Path
+        from simulation.mujoco.plant import Plant
+
+        # Minimal valid 4-triangle tetrahedron binary STL (MuJoCo requires >= 4 vertices).
+        tris = [
+            ((0.0, 0.0, 0.0), (0.02, 0.0, 0.0), (0.0, 0.02, 0.0)),
+            ((0.0, 0.0, 0.0), (0.02, 0.0, 0.0), (0.0, 0.0, 0.02)),
+            ((0.0, 0.0, 0.0), (0.0, 0.02, 0.0), (0.0, 0.0, 0.02)),
+            ((0.02, 0.0, 0.0), (0.0, 0.02, 0.0), (0.0, 0.0, 0.02)),
+        ]
+        stl_bytes = b"\x00" * 80 + struct.pack("<I", len(tris)) + b"".join(
+            struct.pack("<12fH", 0.0, 0.0, 1.0, *v0, *v1, *v2, 0) for v0, v1, v2 in tris
+        )
+        urdf = b"""<robot name="tiny">
+          <link name="base">
+            <visual><geometry><mesh filename="../meshes/visual/tri.stl"/></geometry></visual>
+          </link>
+          <link name="arm"/>
+          <link name="hp"/>
+          <link name="hy"/>
+          <link name="hr"/>
+          <joint name="arm_joint" type="revolute"><parent link="base"/><child link="arm"/></joint>
+          <joint name="head_pitch" type="revolute"><parent link="base"/><child link="hp"/></joint>
+          <joint name="head_yaw" type="revolute"><parent link="hp"/><child link="hy"/></joint>
+          <joint name="head_roll" type="revolute"><parent link="hy"/><child link="hr"/></joint>
+        </robot>"""
+        mjcf = b"""<mujoco model="tiny">
+          <compiler angle="radian" meshdir="../meshes/visual"/>
+          <asset><mesh name="tri" file="tri.stl"/></asset>
+          <worldbody>
+            <body name="base" pos="0 0 0.2">
+              <freejoint name="root"/>
+              <inertial pos="0 0 0" mass="1.0" diaginertia="0.01 0.01 0.01"/>
+              <geom name="foot_geom" type="sphere" size="0.1" pos="0 0 0"/>
+              <body name="arm" pos="0 0 0.05">
+                <joint name="arm_joint" type="hinge" axis="0 1 0" range="-1.5 1.5"/>
+                <inertial pos="0 0 0.05" mass="0.2" diaginertia="0.001 0.001 0.001"/>
+                <geom type="capsule" fromto="0 0 0 0 0 0.1" size="0.02"/>
+              </body>
+              <body name="hp" pos="0 0 0.15">
+                <joint name="head_pitch" type="hinge" axis="0 1 0" range="-0.6 0.6"/>
+                <inertial pos="0 0 0" mass="0.05" diaginertia="0.0005 0.0005 0.0005"/>
+                <body name="hy" pos="0 0 0.02">
+                  <joint name="head_yaw" type="hinge" axis="0 0 1" range="-0.8 0.8"/>
+                  <inertial pos="0 0 0" mass="0.05" diaginertia="0.0005 0.0005 0.0005"/>
+                  <body name="hr" pos="0 0 0.02">
+                    <joint name="head_roll" type="hinge" axis="1 0 0" range="-0.5 0.5"/>
+                    <inertial pos="0 0 0" mass="0.05" diaginertia="0.0005 0.0005 0.0005"/>
+                    <geom type="sphere" size="0.03"/>
+                  </body>
+                </body>
+              </body>
+            </body>
+          </worldbody>
+        </mujoco>"""
+        act_bytes = json.dumps(SAMPLE_PARAMS).encode()
+        sha = lambda b: hashlib.sha256(b).hexdigest()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scene_dir = root / "scene"
+            (scene_dir / "urdf").mkdir(parents=True)
+            (scene_dir / "mjcf").mkdir(parents=True)
+            (scene_dir / "actuator").mkdir(parents=True)
+            (scene_dir / "meshes/visual").mkdir(parents=True)
+            (scene_dir / "urdf/robot.urdf").write_bytes(urdf)
+            (scene_dir / "mjcf/robot.xml").write_bytes(mjcf)
+            (scene_dir / "actuator/parameters.json").write_bytes(act_bytes)
+            (scene_dir / "meshes/visual/tri.stl").write_bytes(stl_bytes)
+            manifest_bytes = json.dumps({
+                "schema_version": 1,
+                "id": "tiny-23plus3-test",
+                "source": {"kind": "test"},
+                "joint_order": ["arm_joint"],
+                "simulation": {
+                    "fixed_joints": [],
+                    "gimbal_joints": ["head_pitch", "head_yaw", "head_roll"],
+                    "physics_dt": 0.002,
+                    "decimation": 10,
+                    "integrator": "implicitfast",
+                    "iterations": 20,
+                    "ls_iterations": 20,
+                    "ccd_iterations": 20,
+                    "floor_friction": [1.0, 0.005, 0.0001],
+                },
+                "assets": {
+                    "urdf": {"path": "urdf/robot.urdf", "sha256": sha(urdf)},
+                    "mjcf": {"path": "mjcf/robot.xml", "sha256": sha(mjcf)},
+                    "actuator_parameters": {
+                        "path": "actuator/parameters.json",
+                        "sha256": sha(act_bytes),
+                    },
+                    "visual_meshes": [{"path": "meshes/visual/tri.stl", "sha256": sha(stl_bytes)}],
+                },
+            }).encode()
+            manifest_path = scene_dir / "scene.json"
+            manifest_path.write_bytes(manifest_bytes)
+
+            pose_bytes = json.dumps({
+                "joint_positions_rad": {"arm_joint": 0.0},
+                "root_position_m": [0.0, 0.0, 0.2],
+                "root_orientation_wxyz": [1.0, 0.0, 0.0, 0.0],
+            }).encode()
+            pose_path = root / "pose.json"
+            pose_path.write_bytes(pose_bytes)
+
+            def head_axis(lo: float, hi: float) -> dict:
+                return {
+                    "home_rad": 0.0,
+                    "range_rad": [lo, hi],
+                    "kp_nm_per_rad": 4.0,
+                    "kd_nm_s_per_rad": 0.2,
+                    "max_torque_nm": 1.0,
+                    "max_speed_rad_s": 6.0,
+                    "centering_stiffness_nm_per_rad": 0.05,
+                    "passive_damping_nm_s_per_rad": 0.01,
+                }
+
+            head_json = json.dumps({
+                "schema_version": 1,
+                "pitch": head_axis(-0.5, 0.5),
+                "yaw": head_axis(-0.7, 0.7),
+                "roll": head_axis(-0.4, 0.4),
+            })
+
+            def open_plant(delay_steps: int) -> Plant:
+                scenario = json.dumps({
+                    "actuator": {"vin": 7.4, "kp_gain": 10.0, "kd_gain": 2.0, "d_period_seconds": 0.01},
+                    "support_geoms": ["foot_geom"],
+                    "self_collision": False,
+                    "actuation_delay_steps": delay_steps,
+                })
+                return Plant(
+                    str(manifest_path),
+                    sha(manifest_bytes),
+                    20_000_000,
+                    scenario,
+                    str(pose_path),
+                    sha(pose_bytes),
+                    head_json,
+                )
+
+            plant = open_plant(1)
+            self.assertEqual(plant.joints, ("arm_joint",))
+            self.assertEqual(plant.head_joints, ("head_pitch", "head_yaw", "head_roll"))
+            self.assertEqual(
+                plant.pose_joints,
+                ("arm_joint", "head_pitch", "head_yaw", "head_roll"),
+            )
+
+            # Driving the head gimbal works while Body torque remains off.
+            plant.set_head_target([0.2, -0.3, 0.1])
+            for _ in range(40):
+                plant.tick()
+            physical, _, electrical, pose_positions, (head_pos, head_vel, head_enabled), contacts = (
+                plant.sample_with_encoder()
+            )
+            self.assertIsNone(contacts)
+            self.assertIsInstance(plant.sample_with_encoder(True)[5], list)
+            self.assertEqual(plant.torque_enabled(), (False, True))
+            self.assertEqual(len(physical[3]), 1)
+            self.assertEqual(physical[5], [False])
+            self.assertEqual(len(electrical[0]), 1)
+            self.assertEqual(len(pose_positions), 4)
+            self.assertTrue(head_enabled)
+            self.assertEqual((len(head_pos), len(head_vel)), (3, 3))
+            self.assertGreater(head_pos[0], 0.05)
+            self.assertLess(head_pos[1], -0.05)
+
+            # Body disable() leaves head torque on; reset pose fails while head torque is on.
+            plant.disable()
+            self.assertTrue(plant.sample_with_encoder()[4][2])
+            with self.assertRaises(RuntimeError):
+                plant.apply_reset_pose()
+            plant.disable_head()
+            self.assertFalse(plant.sample_with_encoder()[4][2])
+
+            # Cross-generation head isolation across delay=0 and delay=3,
+            # both without and with world reset, with Body delay queue strictly Body-only.
+            for delay_steps in (0, 3):
+                for with_reset in (False, True):
+                    p = open_plant(delay_steps)
+                    if delay_steps > 0 and not with_reset:
+                        p.hold([0], [0.0])
+                        p.set_target([0], [0.2])
+                    p.set_head_target([0.0, 0.0, 0.0])
+                    p.tick()
+                    p.set_head_target([0.0, 0.0, math.radians(10.0)])
+                    for _ in range(max(delay_steps, 1)):
+                        p.tick()
+                    if delay_steps > 0:
+                        self.assertEqual(len(p._world._targets), delay_steps)
+                        for _, queued in p._world._targets:
+                            self.assertEqual(len(queued), len(p.joints))
+                    p.disable_head()
+                    for _, queued in p._world._targets:
+                        self.assertEqual(len(queued), len(p.joints))
+                        if delay_steps > 0 and not with_reset:
+                            self.assertAlmostEqual(queued[0], 0.2, places=6)
+                    if with_reset:
+                        for _ in range(10):
+                            p.tick()
+                        p.apply_reset_pose()
+                    roll_before_deg = abs(math.degrees(p.sample_with_encoder()[4][0][2]))
+                    p.set_head_target([0.0, 0.0, 0.0])
+                    peak_roll_deg = 0.0
+                    final_roll_deg = 0.0
+                    for _ in range(80):
+                        p.tick()
+                        hpos, _, henab = p.sample_with_encoder()[4]
+                        self.assertTrue(henab)
+                        final_roll_deg = abs(math.degrees(hpos[2]))
+                        peak_roll_deg = max(peak_roll_deg, final_roll_deg)
+                    self.assertLessEqual(peak_roll_deg, roll_before_deg + 0.05)
+                    self.assertLess(final_roll_deg, 0.05)
+                    if with_reset:
+                        self.assertLess(peak_roll_deg, 0.05)
 
 
 if __name__ == "__main__":

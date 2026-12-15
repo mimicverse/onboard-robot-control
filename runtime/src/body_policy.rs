@@ -27,6 +27,11 @@ impl BodyFeedback {
         self.0.publish(sample)
     }
 
+    /// Report whether a published body observation is currently available within the window.
+    pub fn available(&self, max_age: Duration, max_span: Duration) -> bool {
+        self.0.available(max_age, max_span)
+    }
+
     pub(crate) fn into_core(self) -> Arc<CoreBodyFeedback> {
         self.0
     }

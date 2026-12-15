@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use onboard_hardware_sdk::Transaction;
+use onboard_robot_control_runtime::bracket_clock_anchor;
 use onboard_robot_control_sdk::{ActuationPhase, monotonic_ns};
 use pyo3::{ffi, prelude::*, types::PyModule};
 use rustix::thread::CpuSet;
@@ -31,7 +32,17 @@ type PhysicalFeedbackValues = (
     [f64; 4],
 );
 type EncoderFeedback = (Vec<f64>, Vec<f64>);
-type FeedbackValues = (PhysicalFeedbackValues, Option<EncoderFeedback>);
+type ElectricalFeedback = (Vec<Option<f64>>, Vec<Option<f64>>);
+type HeadFeedback = (Vec<f64>, Vec<f64>, bool);
+type GroundContacts = Option<Vec<[f64; 3]>>;
+type FeedbackValues = (
+    PhysicalFeedbackValues,
+    Option<EncoderFeedback>,
+    ElectricalFeedback,
+    Vec<f64>,
+    HeadFeedback,
+    GroundContacts,
+);
 
 pub struct Sample {
     pub ns: u64,
@@ -40,7 +51,13 @@ pub struct Sample {
     pub positions: Vec<f64>,
     pub velocities: Vec<f64>,
     encoder: Option<EncoderFeedback>,
+    pub voltage_v: Vec<Option<f64>>,
+    pub current_a: Vec<Option<f64>>,
     pub enabled: Vec<bool>,
+    pub pose_positions: Vec<f64>,
+    pub head_positions: Vec<f64>,
+    pub head_velocities: Vec<f64>,
+    pub head_enabled: bool,
     pub angular_velocity: [f64; 3],
     pub gravity: [f64; 3],
     pub root_orientation_wxyz: [f64; 4],
@@ -61,6 +78,8 @@ impl Sample {
         velocities: Vec<f64>,
         enabled: Vec<bool>,
     ) -> Self {
+        let count = positions.len();
+        let pose_positions = positions.clone();
         Self {
             ns: 1,
             sampled_at_boottime_ms: 1,
@@ -68,7 +87,13 @@ impl Sample {
             positions,
             velocities,
             encoder: None,
+            voltage_v: vec![None; count],
+            current_a: vec![None; count],
             enabled,
+            pose_positions,
+            head_positions: Vec::new(),
+            head_velocities: Vec::new(),
+            head_enabled: false,
             angular_velocity: [0.0; 3],
             gravity: [0.0, 0.0, -1.0],
             root_orientation_wxyz: [1.0, 0.0, 0.0, 0.0],
@@ -104,24 +129,12 @@ pub struct Plant {
     anchor: (Instant, u64),
     pub joints: Vec<String>,
     pub joint_limits: Vec<[f64; 2]>,
+    pose_joint_count: usize,
+    pub head_joints: Vec<String>,
+    pub head_limits: Vec<[f64; 2]>,
+    pub head_home: Vec<f64>,
     pub substeps: usize,
     pub timestep: Duration,
-}
-
-fn bracket_clock_anchor() -> (Instant, u64) {
-    let mut best = (Instant::now(), monotonic_ns());
-    let mut best_span = Duration::MAX;
-    for _ in 0..8 {
-        let before = Instant::now();
-        let ns = monotonic_ns();
-        let after = Instant::now();
-        let span = after.saturating_duration_since(before);
-        if span < best_span {
-            best = (before + span / 2, ns);
-            best_span = span;
-        }
-    }
-    best
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -314,7 +327,7 @@ pub struct PlantOpenConfig<'a> {
     pub initial_path: &'a Path,
     pub initial_digest: &'a str,
     pub period: Duration,
-    pub robot_pose: Option<(&'a Path, u32, &'a str)>,
+    pub robot_pose: Option<(&'a Path, u32, &'a [u32], &'a str)>,
     pub observer_cpus: Option<CpuSet>,
     pub head: Option<&'a str>,
 }
@@ -324,6 +337,41 @@ impl Plant {
     pub(crate) fn test_stub(joints: Vec<String>, joint_limits: Vec<[f64; 2]>) -> Self {
         ensure_python_initialized();
         let inner = Python::attach(|py| py.None());
+        Self::test_stub_with_inner(inner, joints, joint_limits)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_stub_with_powered(
+        joints: Vec<String>,
+        joint_limits: Vec<[f64; 2]>,
+        supported: bool,
+        disable_ok: bool,
+    ) -> Self {
+        ensure_python_initialized();
+        let inner = Python::attach(|py| {
+            let code = std::ffi::CString::new(format!(
+                "class _Stub:\n\
+                 \x20   def powered_handoff_support(self): return {sup}\n\
+                 \x20   def disable(self):\n\
+                 \x20       if not {ok}: raise RuntimeError('disable failed')\n\
+                 STUB = _Stub()\n",
+                sup = if supported { "True" } else { "False" },
+                ok = if disable_ok { "True" } else { "False" },
+            ))
+            .unwrap();
+            let module = PyModule::from_code(py, &code, c"stub.py", c"stub").unwrap();
+            module.getattr("STUB").unwrap().unbind()
+        });
+        Self::test_stub_with_inner(inner, joints, joint_limits)
+    }
+
+    #[cfg(test)]
+    fn test_stub_with_inner(
+        inner: Py<PyAny>,
+        joints: Vec<String>,
+        joint_limits: Vec<[f64; 2]>,
+    ) -> Self {
+        let pose_joint_count = joints.len();
         Self {
             inner,
             snapshots: None,
@@ -331,6 +379,10 @@ impl Plant {
             anchor: (Instant::now(), 0),
             joints,
             joint_limits,
+            pose_joint_count,
+            head_joints: Vec::new(),
+            head_limits: Vec::new(),
+            head_home: Vec::new(),
             substeps: 1,
             timestep: Duration::from_millis(20),
         }
@@ -352,7 +404,7 @@ impl Plant {
         let scene = scene.to_str().ok_or(io::ErrorKind::InvalidInput)?;
         let scenario = scenario.to_string();
         let path = initial_path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
-        let mut plant = with_plant_module(|plant| {
+        let (mut plant, pose_joints) = with_plant_module(|plant| {
             let inner = plant.getattr("Plant")?.call1((
                 scene,
                 digest,
@@ -362,27 +414,34 @@ impl Plant {
                 initial_digest,
                 head,
             ))?;
-            Ok::<_, PyErr>(Self {
+            let pose_joints: Vec<String> = inner.getattr("pose_joints")?.extract()?;
+            let plant = Self {
                 joints: inner.getattr("joints")?.extract()?,
                 joint_limits: inner.getattr("joint_limits_rad")?.extract()?,
+                pose_joint_count: pose_joints.len(),
+                head_joints: inner.getattr("head_joints")?.extract()?,
+                head_limits: inner.getattr("head_limits_rad")?.extract()?,
+                head_home: inner.getattr("head_home_rad")?.extract()?,
                 substeps: inner.getattr("substeps")?.extract()?,
                 timestep: Duration::from_nanos(inner.getattr("timestep_ns")?.extract()?),
                 inner: inner.unbind(),
                 snapshots: None,
                 trace_targets: false,
                 anchor: bracket_clock_anchor(),
-            })
+            };
+            Ok::<_, PyErr>((plant, pose_joints))
         })?;
-        if let Some((socket, uid, binding)) = robot_pose {
-            let sample = plant.decode_feedback(plant.sample_values()?)?;
+        if let Some((socket, uid, extra_uids, binding)) = robot_pose {
+            let (sample, contacts) = plant.decode_feedback(plant.sample_values(true)?)?;
             let reader = RobotReader {
                 uid,
+                extra_uids: extra_uids.iter().copied().collect(),
                 binding: binding.into(),
-                joints: plant.joints.clone(),
+                joints: pose_joints,
             };
             plant.snapshots = Some(SnapshotSource::start(
                 socket,
-                plant.pose_frame(&sample),
+                Self::pose_frame(&sample, contacts),
                 observer_cpus,
                 reader,
             )?);
@@ -399,7 +458,17 @@ impl Plant {
     }
 
     pub fn sample(&self) -> io::Result<Sample> {
-        self.decode_sample(self.sample_values()?)
+        self.decode_sample(self.sample_values(self.snapshots.is_some())?)
+    }
+
+    pub fn torque_enabled(&self) -> io::Result<(bool, bool)> {
+        Python::attach(|py| {
+            self.inner
+                .bind(py)
+                .call_method0("torque_enabled")?
+                .extract()
+        })
+        .map_err(io::Error::other)
     }
 
     pub fn ground_plane(&self, name: &str) -> io::Result<GroundPlane> {
@@ -427,11 +496,11 @@ impl Plant {
         })
     }
 
-    fn sample_values(&self) -> io::Result<FeedbackValues> {
+    fn sample_values(&self, include_contacts: bool) -> io::Result<FeedbackValues> {
         Python::attach(|py| {
             self.inner
                 .bind(py)
-                .call_method0("sample_with_encoder")?
+                .call_method1("sample_with_encoder", (include_contacts,))?
                 .extract()
         })
         .map_err(io::Error::other)
@@ -499,7 +568,7 @@ impl Plant {
             }
             timing.authorize_phase(CyclePhase::Feedback, &authorize)?;
             let values = plant
-                .call_method0("sample_with_encoder")
+                .call_method1("sample_with_encoder", (self.snapshots.is_some(),))
                 .and_then(|sample| sample.extract())
                 .map_err(io::Error::other)?;
             Ok::<_, io::Error>((latched_at, values))
@@ -511,15 +580,22 @@ impl Plant {
     }
 
     fn decode_sample(&self, values: FeedbackValues) -> io::Result<Sample> {
-        let sample = self.decode_feedback(values)?;
+        let (sample, contacts) = self.decode_feedback(values)?;
         if let Some(snapshots) = &self.snapshots {
-            snapshots.publish(self.pose_frame(&sample));
+            snapshots.publish(Self::pose_frame(&sample, contacts));
         }
         Ok(sample)
     }
 
-    fn decode_feedback(&self, values: FeedbackValues) -> io::Result<Sample> {
-        let (values, encoder) = values;
+    fn decode_feedback(&self, values: FeedbackValues) -> io::Result<(Sample, GroundContacts)> {
+        let (
+            values,
+            encoder,
+            (voltage_v, current_a),
+            pose_positions,
+            (head_positions, head_velocities, head_enabled),
+            contacts,
+        ) = values;
         let (
             ns,
             sampled_at_boottime_ms,
@@ -545,9 +621,28 @@ impl Plant {
             base.checked_sub(delta)
         }
         .ok_or(io::ErrorKind::InvalidData)?;
-        if [positions.len(), velocities.len(), enabled.len()]
-            .iter()
-            .any(|len| *len != self.joints.len())
+        if [
+            positions.len(),
+            velocities.len(),
+            enabled.len(),
+            voltage_v.len(),
+            current_a.len(),
+        ]
+        .iter()
+        .any(|len| *len != self.joints.len())
+            || pose_positions.len() != self.pose_joint_count
+            || head_positions.len() != self.head_joints.len()
+            || head_velocities.len() != self.head_joints.len()
+            || pose_positions
+                .iter()
+                .chain(&head_positions)
+                .chain(&head_velocities)
+                .any(|value| !value.is_finite())
+            || voltage_v
+                .iter()
+                .chain(&current_a)
+                .flatten()
+                .any(|value| !value.is_finite())
             || encoder.as_ref().is_some_and(|(positions, velocities)| {
                 positions.len() != self.joints.len()
                     || velocities.len() != self.joints.len()
@@ -562,25 +657,34 @@ impl Plant {
                 "MuJoCo sample changed its joint layout",
             ));
         }
-        Ok(Sample {
-            ns,
-            sampled_at_boottime_ms,
-            observed,
-            positions,
-            velocities,
-            encoder,
-            enabled,
-            angular_velocity,
-            gravity,
-            root_orientation_wxyz,
-            pose: Pose {
-                step,
-                position_world,
-                velocity_world,
-                forward_world,
-                projected_gravity: gravity,
+        Ok((
+            Sample {
+                ns,
+                sampled_at_boottime_ms,
+                observed,
+                positions,
+                velocities,
+                encoder,
+                voltage_v,
+                current_a,
+                enabled,
+                pose_positions,
+                head_positions,
+                head_velocities,
+                head_enabled,
+                angular_velocity,
+                gravity,
+                root_orientation_wxyz,
+                pose: Pose {
+                    step,
+                    position_world,
+                    velocity_world,
+                    forward_world,
+                    projected_gravity: gravity,
+                },
             },
-        })
+            contacts,
+        ))
     }
 
     pub fn hold(
@@ -617,10 +721,13 @@ impl Plant {
     }
 
     pub fn advance_passive(&self) -> io::Result<Sample> {
+        let include_contacts = self.snapshots.is_some();
         let values = Python::attach(|py| {
             let plant = self.inner.bind(py);
             plant.call_method0("tick")?;
-            plant.call_method0("sample_with_encoder")?.extract()
+            plant
+                .call_method1("sample_with_encoder", (include_contacts,))?
+                .extract()
         })
         .map_err(io::Error::other)?;
         self.decode_sample(values)
@@ -628,6 +735,23 @@ impl Plant {
 
     pub fn disable(&self) -> io::Result<()> {
         self.call("disable")
+    }
+
+    pub fn set_head_target(&self, positions_rad: [f64; 3], deadline: Instant) -> io::Result<()> {
+        Python::attach(|py| {
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            self.inner
+                .bind(py)
+                .call_method1("set_head_target", (positions_rad.to_vec(),))
+                .map(drop)
+                .map_err(io::Error::other)
+        })
+    }
+
+    pub fn disable_head(&self) -> io::Result<()> {
+        self.call("disable_head")
     }
 
     pub fn verify_fresh_world(&self, deadline: Instant) -> io::Result<()> {
@@ -679,16 +803,22 @@ impl Plant {
         limits: &[[f64; 2]],
         authorize: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<(Instant, Sample)> {
-        let started = Python::attach(|py| {
+        let include_contacts = self.snapshots.is_some();
+        let (started, values) = Python::attach(|py| {
             authorize()?;
             let started = Instant::now();
-            self.inner
+            let values = self
+                .inner
                 .bind(py)
-                .call_method1("powered_handoff_step", (target.to_vec(), limits.to_vec()))
-                .map(|_| started)
-                .map_err(io::Error::other)
+                .call_method1(
+                    "powered_handoff_step",
+                    (target.to_vec(), limits.to_vec(), include_contacts),
+                )
+                .and_then(|sample| sample.extract())
+                .map_err(io::Error::other)?;
+            Ok::<_, io::Error>((started, values))
         })?;
-        Ok((started, self.sample()?))
+        Ok((started, self.decode_sample(values)?))
     }
 
     pub fn select_powered_handoff_mode(
@@ -741,10 +871,13 @@ impl Plant {
             });
             record(frame);
         };
-        if let Ok(sample) = self.sample() {
+        if let Ok(values) = self.sample_values(false)
+            && let Ok((sample, _)) = self.decode_feedback(values)
+        {
             capture("simulation_before_pose_reset", &sample);
         }
-        Python::attach(|py| {
+        let include_contacts = self.snapshots.is_some();
+        let values = Python::attach(|py| {
             if Instant::now() >= deadline {
                 return Err(io::ErrorKind::TimedOut.into());
             }
@@ -756,10 +889,13 @@ impl Plant {
             authorize(started)?;
             inner
                 .call_method1("apply_reset_pose", (pose,))
-                .map(drop)
+                .map_err(io::Error::other)?;
+            inner
+                .call_method1("sample_with_encoder", (include_contacts,))
+                .and_then(|sample| sample.extract())
                 .map_err(io::Error::other)
         })?;
-        let sample = self.sample()?;
+        let sample = self.decode_sample(values)?;
         capture("simulation_at_reset_pose", &sample);
         Ok(sample)
     }
@@ -769,21 +905,14 @@ impl Plant {
             .map_err(io::Error::other)
     }
 
-    fn pose_frame(&self, sample: &Sample) -> Frame {
-        let contacts = Python::attach(|py| {
-            self.inner
-                .bind(py)
-                .call_method0("ground_contacts")?
-                .extract::<Vec<[f64; 3]>>()
-        })
-        .ok();
+    fn pose_frame(sample: &Sample, contacts: GroundContacts) -> Frame {
         Frame {
             sampled_at_ns: sample.ns,
             root_position_m: sample.pose.position_world,
             root_orientation_wxyz: sample.root_orientation_wxyz,
             angular_velocity_rad_s: sample.angular_velocity,
             projected_gravity: sample.gravity,
-            joint_positions_rad: sample.positions.clone(),
+            joint_positions_rad: sample.pose_positions.clone(),
             ground_contacts_m: contacts,
         }
     }

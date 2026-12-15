@@ -353,6 +353,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "onboard-robot-control-teaching"
+version = "0.3.0"
+dependencies = [
+ "onboard-robot-control-sdk",
+]
+
+[[package]]
 name = "onboard-simulation-control"
 version = "0.3.0"
 dependencies = [
@@ -362,6 +369,7 @@ dependencies = [
  "onboard-robot-control-assembly",
  "onboard-robot-control-runtime",
  "onboard-robot-control-sdk",
+ "onboard-robot-control-teaching",
  "parking_lot",
  "prost",
  "pyo3",

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 mimicverse.ai
 // SPDX-License-Identifier: GPL-3.0-only
 
+use arc_swap::ArcSwapOption;
 use onboard_hardware_sdk::{
     Adoption, CommandBackend, Generation, HardwareBackend, Transaction, Transmission,
     joint::{
@@ -42,6 +43,27 @@ struct PassiveClock {
     next: Instant,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GimbalState {
+    Released,
+    Acquired { active: bool },
+}
+
+impl GimbalState {
+    fn is_released(self) -> bool {
+        matches!(self, Self::Released)
+    }
+
+    fn is_active(self) -> bool {
+        matches!(self, Self::Acquired { active: true })
+    }
+}
+
+struct BodyPublisher {
+    feedback: BodyFeedback,
+    last_sample: Option<Instant>,
+}
+
 struct Device {
     plant: Plant,
     sample: Option<Arc<Sample>>,
@@ -50,6 +72,7 @@ struct Device {
     fenced: Option<Fenced>,
     fault: Option<io::Error>,
     stopping: bool,
+    gimbal: GimbalState,
 }
 
 struct Fenced {
@@ -62,6 +85,8 @@ struct Shared {
     observation_period: Duration,
     observations: SimulationObservations,
     device: Mutex<Device>,
+    latest_sample: ArcSwapOption<Sample>,
+    body_publisher: Option<Mutex<BodyPublisher>>,
     changed: SampleChange,
     writer: Mutex<Option<Writer>>,
     event_log: mpsc::SyncSender<serde_json::Value>,
@@ -97,6 +122,309 @@ impl SampleChange {
 #[derive(Clone)]
 pub struct Revocation(Arc<Shared>);
 
+/// In-process bridge sharing the single MuJoCo world between Body (23 axes)
+/// and the embedded 3-axis simulated Gimbal host.
+#[derive(Clone)]
+pub(crate) struct HeadGimbalBridge(Arc<Shared>);
+
+pub(crate) struct HeadState {
+    pub positions_rad: [f64; 3],
+    pub velocities_rad_s: [f64; 3],
+    pub enabled: bool,
+    pub observed_at: Instant,
+}
+
+impl Shared {
+    fn record_latest(&self, sample: &Arc<Sample>) {
+        self.latest_sample.store(Some(Arc::clone(sample)));
+    }
+
+    fn clear_latest(&self) {
+        self.latest_sample.store(None);
+    }
+
+    fn revoke_feedback(&self, device: &mut Device) {
+        self.clear_latest();
+        self.clear_body_feedback();
+        device.sample = None;
+    }
+
+    fn set_fault(&self, device: &mut Device, error: io::Error) {
+        device.passive = None;
+        self.revoke_feedback(device);
+        device.fault.get_or_insert(error);
+    }
+
+    fn set_fault_with(&self, device: &mut Device, error: impl FnOnce() -> io::Error) {
+        device.passive = None;
+        self.revoke_feedback(device);
+        device.fault.get_or_insert_with(error);
+    }
+
+    /// Revoke active powered-handoff support if expired, lost, or faulted.
+    /// Returns `Some(needs_retry_sleep)` when a cutoff transition occurred.
+    fn handle_powered_support_cutoff(
+        &self,
+        device: &mut Device,
+        started: Instant,
+        next: Option<Instant>,
+    ) -> Option<bool> {
+        let end = device.powered_until?;
+        if !(started >= end
+            || device.fault.is_some()
+            || (next.is_some_and(|due| started >= due)
+                && !device.plant.powered_handoff_supported().unwrap_or(false)))
+        {
+            return None;
+        }
+        device.passive = None;
+        self.revoke_feedback(device);
+        match device.plant.disable() {
+            Ok(()) => {
+                device.powered_until = None;
+                self.set_fault_with(device, || {
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "Prepared powered support expired or was lost",
+                    )
+                });
+                self.changed.notify();
+                Some(false)
+            }
+            Err(error) => {
+                // No physics step or transfer may proceed. Keep the original
+                // cutoff armed until the plant confirms removal of control.
+                self.set_fault(device, error);
+                self.changed.notify();
+                Some(true)
+            }
+        }
+    }
+
+    fn in_standby(&self) -> bool {
+        self.observations
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|obs| (obs.in_standby)())
+    }
+
+    fn publish_body(&self, _device: &Device, snapshot: &Sample) -> io::Result<()> {
+        let Some(publisher) = &self.body_publisher else {
+            return Ok(());
+        };
+        let mut publisher = publisher.lock();
+        if publisher
+            .last_sample
+            .is_none_or(|previous| snapshot.observed > previous)
+        {
+            publisher.feedback.publish(Some(BodyObservation {
+                first_observed: snapshot.observed,
+                last_observed: snapshot.observed,
+                angular_velocity_rad_per_s: snapshot.angular_velocity,
+                projected_gravity: snapshot.gravity,
+                orientation_wxyz: Some(snapshot.root_orientation_wxyz),
+            }))?;
+            publisher.last_sample = Some(snapshot.observed);
+        }
+        Ok(())
+    }
+
+    fn clear_body_feedback(&self) {
+        if let Some(publisher) = &self.body_publisher {
+            let publisher = publisher.lock();
+            let _ = publisher.feedback.publish(None);
+        }
+    }
+
+    fn fresh_sample(&self, device: &Device) -> io::Result<Arc<Sample>> {
+        if let Some(sample) = self.latest_sample.load_full()
+            && sample.observed.elapsed() <= self.observation_period
+        {
+            return Ok(sample);
+        }
+        let sample = Arc::new(device.plant.sample()?);
+        self.record_latest(&sample);
+        Ok(sample)
+    }
+
+    fn ensure_gimbal_released(&self, device: &Device) -> io::Result<()> {
+        if !device.gimbal.is_released() || device.plant.torque_enabled()?.1 {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Simulation reset requires gimbal control to be released with torque off",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl HeadGimbalBridge {
+    fn lock_device_fenced(
+        &self,
+        is_closed: &dyn Fn() -> bool,
+        deadline: Instant,
+    ) -> io::Result<MutexGuard<'_, Device>> {
+        const POLL_SLICE: Duration = Duration::from_millis(2);
+        let closed_err = || {
+            io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Gimbal admission fence is closed",
+            )
+        };
+        let device = loop {
+            if is_closed() {
+                return Err(closed_err());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            if let Some(guard) = self
+                .0
+                .device
+                .try_lock_until((now + POLL_SLICE).min(deadline))
+            {
+                break guard;
+            }
+        };
+        if is_closed() {
+            return Err(closed_err());
+        }
+        if device.stopping {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "MuJoCo simulation stopped",
+            ));
+        }
+        if let Some(fault) = &device.fault {
+            return Err(io::Error::new(fault.kind(), fault.to_string()));
+        }
+        Ok(device)
+    }
+}
+
+impl crate::gimbal::HeadActuator for HeadGimbalBridge {
+    fn head_limits_and_home(&self) -> io::Result<([[f64; 2]; 3], [f64; 3])> {
+        let device = self.0.device.lock();
+        let limits: [[f64; 2]; 3] = device
+            .plant
+            .head_limits
+            .as_slice()
+            .try_into()
+            .map_err(|_| invalid("Simulation head gimbal requires three configured head axes"))?;
+        let home: [f64; 3] =
+            device.plant.head_home.as_slice().try_into().map_err(|_| {
+                invalid("Simulation head gimbal requires three configured head axes")
+            })?;
+        Ok((limits, home))
+    }
+
+    fn acquire_head(&self, deadline: Instant) -> io::Result<()> {
+        let mut device = self.0.available_device(deadline)?;
+        if !device.gimbal.is_released() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Simulation head gimbal is already acquired",
+            ));
+        }
+        device.gimbal = GimbalState::Acquired { active: false };
+        Ok(())
+    }
+
+    fn release_head(&self, deadline: Instant) -> io::Result<()> {
+        let mut device = device_before(&self.0, deadline)?;
+        let result = device.plant.disable_head();
+        self.0.clear_latest();
+        if result.is_ok() {
+            device.gimbal = GimbalState::Released;
+        }
+        self.0.changed.notify();
+        result
+    }
+
+    fn set_head_target(
+        &self,
+        targets_rad: [f64; 3],
+        is_closed: &dyn Fn() -> bool,
+        deadline: Instant,
+    ) -> io::Result<()> {
+        let mut device = self.lock_device_fenced(is_closed, deadline)?;
+        before(deadline)?;
+        device.plant.set_head_target(targets_rad, deadline)?;
+        device.gimbal = GimbalState::Acquired { active: true };
+        self.0.clear_latest();
+        self.0.changed.notify();
+        Ok(())
+    }
+
+    fn disable_head(&self, deadline: Instant) -> io::Result<()> {
+        let mut device = device_before(&self.0, deadline)?;
+        device.plant.disable_head()?;
+        if !device.gimbal.is_released() {
+            device.gimbal = GimbalState::Acquired { active: false };
+        }
+        self.0.clear_latest();
+        self.0.changed.notify();
+        Ok(())
+    }
+
+    fn read_head_state_fenced(
+        &self,
+        is_closed: &dyn Fn() -> bool,
+        deadline: Instant,
+    ) -> io::Result<HeadState> {
+        let device = self.lock_device_fenced(is_closed, deadline)?;
+        let sample = self.0.fresh_sample(&device)?;
+        drop(device);
+        let positions_rad: [f64; 3] = sample
+            .head_positions
+            .as_slice()
+            .try_into()
+            .map_err(|_| invalid("MuJoCo sample lacks three head axes"))?;
+        let velocities_rad_s: [f64; 3] = sample
+            .head_velocities
+            .as_slice()
+            .try_into()
+            .map_err(|_| invalid("MuJoCo sample lacks three head axes"))?;
+        Ok(HeadState {
+            positions_rad,
+            velocities_rad_s,
+            enabled: sample.head_enabled,
+            observed_at: sample.observed,
+        })
+    }
+}
+
+impl HeadGimbalBridge {
+    fn to_body_sample(sample: &Sample) -> onboard_hardware_sdk::gimbal::BodySample {
+        onboard_hardware_sdk::gimbal::BodySample {
+            source_generation: 1,
+            source_time_ns: sample.ns,
+            uncertainty_ns: 0,
+            orientation_wxyz: sample.root_orientation_wxyz.map(|v| v as f32),
+            angular_velocity_rad_per_s: sample.angular_velocity.map(|v| v as f32),
+        }
+    }
+
+    pub(crate) fn body_attitude_sample(&self) -> Option<onboard_hardware_sdk::gimbal::BodySample> {
+        if let Some(sample) = self.0.latest_sample.load_full()
+            && sample.observed.elapsed() <= self.0.observation_period
+        {
+            return Some(Self::to_body_sample(&sample));
+        }
+        let device = self
+            .0
+            .device
+            .try_lock_until(Instant::now() + Duration::from_millis(20))?;
+        if device.stopping || device.fault.is_some() {
+            return None;
+        }
+        let sample = self.0.fresh_sample(&device).ok()?;
+        Some(Self::to_body_sample(&sample))
+    }
+}
+
 struct Cycle {
     transaction: Transaction,
     deadline: Instant,
@@ -129,11 +457,10 @@ pub struct Body {
     trace: Option<SubstepTrace>,
     trace_pending: Option<(Transaction, Arc<Sample>)>,
     revocation: Revocation,
+    gimbal_host: Option<crate::gimbal::EmbeddedGimbal>,
     passive_worker: Option<JoinHandle<()>>,
     binding: Arc<Binding>,
     feedback_limit_margin_rad: f64,
-    body: Option<BodyFeedback>,
-    last_body_sample: Option<Instant>,
     cycle: Option<Cycle>,
     originals: BTreeMap<Transaction, Original>,
     retired_through: Option<u64>,
@@ -198,6 +525,7 @@ impl Shared {
     fn run_passive(&self) {
         let mut next_idle_pose = Instant::now();
         let mut next_standby_body = next_idle_pose;
+        let mut next_gimbal_step = next_idle_pose;
         loop {
             let mut device = self.device.lock();
             if device.stopping {
@@ -205,77 +533,99 @@ impl Shared {
             }
             let started = Instant::now();
             let next = device.passive.as_ref().map(|clock| clock.next);
-            if let Some(end) = device.powered_until
-                && (started >= end
-                    || device.fault.is_some()
-                    || (next.is_some_and(|due| started >= due)
-                        && !device.plant.powered_handoff_supported().unwrap_or(false)))
+            if let Some(needs_retry_sleep) =
+                self.handle_powered_support_cutoff(&mut device, started, next)
             {
-                device.passive = None;
-                device.sample = None;
-                match device.plant.disable() {
-                    Ok(()) => {
-                        device.powered_until = None;
-                        device.fault.get_or_insert_with(|| {
-                            io::Error::new(
-                                io::ErrorKind::TimedOut,
-                                "Prepared powered support expired or was lost",
-                            )
-                        });
-                        self.changed.notify();
-                    }
-                    Err(error) => {
-                        // No physics step or transfer may proceed. Keep the original
-                        // cutoff armed until the plant confirms removal of control.
-                        device.fault.get_or_insert(error);
-                        self.changed.notify();
-                        drop(device);
-                        thread::sleep(self.timestep);
-                    }
+                if needs_retry_sleep {
+                    drop(device);
+                    thread::sleep(self.timestep);
                 }
                 continue;
             }
             let idle = self.writer.lock().is_none();
-            if idle && started >= next_standby_body && next.is_none_or(|next| started < next) {
+            let standby_enabled = self.body_publisher.is_some();
+            if idle
+                && standby_enabled
+                && started >= next_standby_body
+                && next.is_none_or(|next| started < next)
+            {
                 next_standby_body = started + self.observation_period;
-                drop(device);
-                // The callback takes the ordinary Body owner before Device.
-                if self
-                    .observations
-                    .read()
-                    .unwrap()
-                    .as_ref()
-                    .is_some_and(|read| (read.refresh_standby_body)())
-                {
+                if self.in_standby() {
+                    let sample = if device.fault.is_some() {
+                        Err(io::ErrorKind::NotConnected.into())
+                    } else if device.passive.is_some() {
+                        device
+                            .sample
+                            .clone()
+                            .ok_or_else(|| io::ErrorKind::WouldBlock.into())
+                    } else {
+                        // Do not let a previously cached reset frame replace this
+                        // newer measurement when the next ordinary read starts.
+                        device.sample = None;
+                        self.fresh_sample(&device)
+                    };
+                    if sample
+                        .and_then(|sample| self.publish_body(&device, &sample))
+                        .is_err()
+                    {
+                        self.clear_body_feedback();
+                    }
                     next_idle_pose = started + IDLE_POSE_PERIOD;
                 }
+                MutexGuard::unlock_fair(device);
                 continue;
             }
+            let standby_wake = (idle && standby_enabled).then_some(next_standby_body);
             let Some(next) = next else {
+                let gimbal_running = idle && device.fault.is_none() && device.gimbal.is_active();
+                if gimbal_running {
+                    if started < next_gimbal_step {
+                        let wake =
+                            standby_wake.map_or(next_gimbal_step, |s| next_gimbal_step.min(s));
+                        self.changed.wait(device, Some(wake));
+                        continue;
+                    }
+                    match device.plant.advance_passive() {
+                        Ok(sample) => {
+                            let sample = Arc::new(sample);
+                            self.record_latest(&sample);
+                            device.sample = Some(sample);
+                            next_gimbal_step = started + self.timestep;
+                            next_idle_pose = started + IDLE_POSE_PERIOD;
+                        }
+                        Err(error) => {
+                            self.set_fault(&mut device, error);
+                        }
+                    }
+                    self.changed.notify();
+                    MutexGuard::unlock_fair(device);
+                    continue;
+                }
                 if device.fault.is_some() || !device.plant.publishes_pose() || !idle {
-                    self.changed.wait(device, idle.then_some(next_standby_body));
+                    self.changed.wait(device, standby_wake);
                 } else if started < next_idle_pose {
-                    self.changed
-                        .wait(device, Some(next_idle_pose.min(next_standby_body)));
+                    let wake = standby_wake.map_or(next_idle_pose, |s| next_idle_pose.min(s));
+                    self.changed.wait(device, Some(wake));
                 } else {
                     // Publish a real idle pose without advancing physics or
                     // replacing the feedback used by Control.
-                    let _ = device.plant.sample();
+                    if let Ok(sample) = device.plant.sample() {
+                        self.record_latest(&Arc::new(sample));
+                    }
                     next_idle_pose = started + IDLE_POSE_PERIOD;
                     MutexGuard::unlock_fair(device);
                 }
                 continue;
             };
+            if device.fault.is_some() {
+                device.passive = None;
+                self.changed.wait(device, standby_wake);
+                continue;
+            }
             if started < next {
                 let wake = device.powered_until.map_or(next, |end| next.min(end));
-                self.changed.wait(
-                    device,
-                    Some(if idle {
-                        wake.min(next_standby_body)
-                    } else {
-                        wake
-                    }),
-                );
+                self.changed
+                    .wait(device, Some(standby_wake.map_or(wake, |s| wake.min(s))));
                 continue;
             }
             match device.plant.advance_passive() {
@@ -290,12 +640,12 @@ impl Shared {
                     // Start no faster than the physics timestep. A late wake
                     // shifts the next deadline without replaying missed ticks.
                     clock.next = started + self.timestep;
+                    self.record_latest(&sample);
                     device.sample = Some(sample);
                 }
                 Err(error) => {
-                    device.fault = Some(error);
-                    device.sample = None;
                     device.passive = None;
+                    self.set_fault(&mut device, error);
                 }
             }
             self.changed.notify();
@@ -307,17 +657,54 @@ impl Shared {
         loop {
             let device = self.available_device(deadline)?;
             if let Some(sample) = &device.sample
-                && (device.passive.is_none() || sample.observed >= requested_at)
+                && sample.observed >= requested_at
             {
+                before(deadline)?;
+                self.publish_body(&device, sample)?;
                 return Ok(Arc::clone(sample));
             }
             if device.passive.is_none() {
-                return device.plant.sample().map(Arc::new);
+                let mut sample = device.plant.sample()?;
+                // Synchronous standby read happens after requested_at; absorb sub-millisecond
+                // monotonic/Instant clock-anchor bracket jitter without hiding real stale data.
+                if sample.observed < requested_at
+                    && requested_at.saturating_duration_since(sample.observed)
+                        <= Duration::from_millis(2)
+                {
+                    sample.observed = requested_at;
+                }
+                before(deadline)?;
+                let sample = Arc::new(sample);
+                self.record_latest(&sample);
+                self.publish_body(&device, &sample)?;
+                return Ok(sample);
             }
             // Passive reads may wait for the clock's next sample. Their
             // deadlines and arrival order cannot advance that clock.
             self.changed.wait(device, Some(deadline));
         }
+    }
+
+    fn publish_handoff_sample(
+        &self,
+        device: &mut Device,
+        generation: u64,
+        sample: &Arc<Sample>,
+    ) -> io::Result<()> {
+        let writer = self.writer.lock();
+        if !writer
+            .as_ref()
+            .is_some_and(|active| active.generation == generation && !active.closing)
+            || device.fenced.is_some()
+            || device.fault.is_some()
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.record_latest(sample);
+        device.sample = Some(Arc::clone(sample));
+        self.publish_body(device, sample)?;
+        drop(writer);
+        Ok(())
     }
 
     fn active(&self, generation: u64) -> bool {
@@ -385,7 +772,9 @@ impl Shared {
                 },
             );
         }
-        device.sample = Some(Arc::new(sample));
+        let sample = Arc::new(sample);
+        self.record_latest(&sample);
+        device.sample = Some(sample);
         Ok(latched_at)
     }
 }
@@ -463,7 +852,12 @@ impl JointRevocation for Revocation {
                     let deadline_ns = motion_witness::deadline_ns(deadline)?;
                     Some((capture, deadline_ns))
                 });
-            device.plant.disable()?;
+            if let Err(error) = device.plant.disable() {
+                self.0
+                    .set_fault(&mut device, io::Error::new(error.kind(), error.to_string()));
+                self.0.changed.notify();
+                return Err(error);
+            }
             device.powered_until = None;
             device.fenced = Some(Fenced {
                 generation,
@@ -474,7 +868,7 @@ impl JointRevocation for Revocation {
                     .stop
                     .start(generation, stop_started_ns, monotonic_ns(), deadline_ns);
             }
-            device.sample = None;
+            self.0.revoke_feedback(&mut device);
             if device
                 .fault
                 .as_ref()
@@ -532,6 +926,7 @@ impl Revocation {
         if previous.reset {
             return Ok(());
         }
+        shared.ensure_gimbal_released(&device)?;
         before(reset_end)?;
         let result = device.plant.apply_reset_pose(
             generation,
@@ -540,6 +935,8 @@ impl Revocation {
             &mut progress.started,
             |started| {
                 *started = true;
+                shared.clear_latest();
+                shared.clear_body_feedback();
                 Ok(())
             },
             |event| {
@@ -548,16 +945,17 @@ impl Revocation {
         );
         match result {
             Ok(sample) => {
+                let sample = Arc::new(sample);
                 device.fenced.as_mut().unwrap().reset = true;
                 device.passive = None;
                 device.fault = None;
-                device.sample = Some(Arc::new(sample));
+                shared.record_latest(&sample);
+                device.sample = Some(sample);
             }
             Err(error) if error.kind() == io::ErrorKind::TimedOut => return Err(error),
             Err(error) => {
                 device.passive = None;
-                device.sample = None;
-                device.fault = Some(io::Error::new(error.kind(), error.to_string()));
+                shared.set_fault(&mut device, io::Error::new(error.kind(), error.to_string()));
                 shared.changed.notify();
                 return Err(error);
             }
@@ -621,6 +1019,14 @@ impl Body {
                 fenced: None,
                 fault: None,
                 stopping: false,
+                gimbal: GimbalState::Released,
+            }),
+            latest_sample: ArcSwapOption::empty(),
+            body_publisher: body.map(|feedback| {
+                Mutex::new(BodyPublisher {
+                    feedback,
+                    last_sample: None,
+                })
             }),
             changed: SampleChange::default(),
             writer: Mutex::new(None),
@@ -638,11 +1044,10 @@ impl Body {
             trace_pending: None,
             entry_policies: BTreeMap::new(),
             revocation: Revocation(shared),
+            gimbal_host: None,
             passive_worker: Some(passive_worker),
             binding: Arc::new(binding),
             feedback_limit_margin_rad,
-            body,
-            last_body_sample: None,
             cycle: None,
             originals: BTreeMap::new(),
             retired_through: None,
@@ -666,6 +1071,7 @@ impl Body {
                 "The new simulation world is not independently available",
             ));
         }
+        shared.ensure_gimbal_released(&device)?;
         device.plant.verify_fresh_world(deadline)?;
         before(deadline)?;
         Ok(deadline)
@@ -689,6 +1095,14 @@ impl Body {
         {
             trace.confirm(receipt, adopted_at, &input);
         }
+    }
+
+    pub(crate) fn head_gimbal_bridge(&self) -> HeadGimbalBridge {
+        HeadGimbalBridge(Arc::clone(&self.revocation.0))
+    }
+
+    pub(crate) fn attach_gimbal_host(&mut self, host: crate::gimbal::EmbeddedGimbal) {
+        self.gimbal_host = Some(host);
     }
 
     pub fn observations(&self) -> SimulationObservations {
@@ -768,17 +1182,23 @@ impl Body {
     ) -> io::Result<()> {
         let shared = &self.revocation.0;
         let mut device = device_before(shared, deadline)?;
-        if shared.writer.lock().is_some()
-            || device
-                .plant
-                .sample()?
-                .enabled
-                .iter()
-                .any(|enabled| *enabled)
-        {
+        if shared.writer.lock().is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "Idle simulation reset requires a writer-free world with torque off",
+                "Idle simulation reset requires body and gimbal to be writer-free with torque off",
+            ));
+        }
+        if !device.gimbal.is_released() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Simulation reset requires gimbal control to be released with torque off",
+            ));
+        }
+        let (body_enabled, head_enabled) = device.plant.torque_enabled()?;
+        if body_enabled || head_enabled {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Idle simulation reset requires body and gimbal to be writer-free with torque off",
             ));
         }
         let result = device.plant.apply_reset_pose(
@@ -788,7 +1208,9 @@ impl Body {
             started,
             |started| {
                 authorize(started)?;
-                before(deadline).inspect_err(|_| *started = false)
+                before(deadline).inspect_err(|_| *started = false)?;
+                shared.clear_latest();
+                Ok(())
             },
             |event| {
                 let _ = shared.event_log.try_send(event);
@@ -800,71 +1222,15 @@ impl Body {
             // The next read measures the restored world even when no observer
             // had a chance to replace the initial reset sample.
             device.sample = None;
+            shared.clear_latest();
             device.fault = result
                 .as_ref()
                 .err()
                 .map(|error| io::Error::new(error.kind(), error.to_string()));
             shared.changed.notify();
-            self.last_body_sample = None;
-            if let Some(body) = &self.body {
-                let _ = body.publish(None);
-            }
+            shared.clear_body_feedback();
         }
         result.map(drop)
-    }
-
-    pub fn refresh_standby_body(&mut self) -> bool {
-        if self.body.is_none() {
-            return false;
-        }
-        let shared = Arc::clone(&self.revocation.0);
-        let Some(mut device) = shared.device.try_lock() else {
-            return false;
-        };
-        if device.stopping || shared.writer.lock().is_some() {
-            return false;
-        }
-        let sample = if device.fault.is_some() {
-            Err(io::ErrorKind::NotConnected.into())
-        } else if device.passive.is_some() {
-            // This is the worker that advances the passive clock. Read only
-            // an actual completed frame and never wait for another tick here.
-            device
-                .sample
-                .clone()
-                .ok_or_else(|| io::ErrorKind::WouldBlock.into())
-        } else {
-            // Do not let a previously cached reset frame replace this
-            // newer measurement when the next ordinary read starts.
-            device.sample = None;
-            device.plant.sample().map(Arc::new)
-        };
-        if sample
-            .and_then(|sample| self.publish_body(&sample))
-            .is_err()
-            && let Some(body) = &self.body
-        {
-            let _ = body.publish(None);
-        }
-        true
-    }
-
-    fn publish_body(&mut self, snapshot: &Sample) -> io::Result<()> {
-        // A prepared cycle can use a frame already returned by an
-        // ordinary read. Publish its inertial evidence only once.
-        if let Some(body) = &self.body
-            && self.last_body_sample != Some(snapshot.observed)
-        {
-            body.publish(Some(BodyObservation {
-                first_observed: snapshot.observed,
-                last_observed: snapshot.observed,
-                angular_velocity_rad_per_s: snapshot.angular_velocity,
-                projected_gravity: snapshot.gravity,
-                orientation_wxyz: Some(snapshot.root_orientation_wxyz),
-            }))?;
-            self.last_body_sample = Some(snapshot.observed);
-        }
-        Ok(())
     }
 
     pub fn read_for_stop(&mut self, deadline: Instant) -> io::Result<(Batch, BodyStopTime)> {
@@ -973,15 +1339,11 @@ impl Body {
         before(deadline)?;
         let result = (|| {
             let snapshot = self.revocation.0.observed(deadline, requested_at)?;
-            before(deadline)?;
-            self.publish_body(&snapshot)?;
             let batch = self.feedback_batch(&snapshot, scope, source);
             Ok((batch, snapshot))
         })();
-        if result.is_err()
-            && let Some(body) = &self.body
-        {
-            body.publish(None)?;
+        if result.is_err() {
+            self.revocation.0.clear_body_feedback();
         }
         result
     }
@@ -1014,8 +1376,8 @@ impl Body {
                         last_observed_at: snapshot.observed,
                         position_rad: Some(positions[index]),
                         velocity_rad_per_s: Some(velocities[index]),
-                        current_a: None,
-                        voltage_v: None,
+                        current_a: snapshot.current_a[index],
+                        voltage_v: snapshot.voltage_v[index],
                         temperature_c: None,
                         status_flags: None,
                     })
@@ -1149,7 +1511,10 @@ impl Body {
                     }
                     Err(error) => {
                         if error.kind() != io::ErrorKind::Interrupted {
-                            device.fault = Some(io::Error::new(error.kind(), error.to_string()));
+                            shared.set_fault(
+                                &mut device,
+                                io::Error::new(error.kind(), error.to_string()),
+                            );
                         }
                         drop(device);
                         return Err(uncertain(CycleTiming::timeout_detail(Some(timing), error)));
@@ -1264,10 +1629,16 @@ impl Body {
 
 impl Drop for Body {
     fn drop(&mut self) {
+        if let Some(mut gimbal) = self.gimbal_host.take()
+            && let Err(error) = gimbal.shutdown()
+        {
+            eprintln!("Embedded simulated gimbal: {error}");
+        }
         let shared = &self.revocation.0;
         {
             let mut device = shared.device.lock();
             device.stopping = true;
+            shared.clear_latest();
             shared.changed.notify();
         }
         if let Some(worker) = self.passive_worker.take() {
@@ -1592,10 +1963,6 @@ impl BodyDynamics<Body> for SimulationDynamics {
         body.observations()
     }
 
-    fn refresh_standby_body(&self, body: &mut Body) -> bool {
-        body.refresh_standby_body()
-    }
-
     fn reset_idle(
         &self,
         body: &mut Body,
@@ -1707,9 +2074,6 @@ impl PoweredHandoffBackend for SimulationHandoffBackend<'_> {
         end: Instant,
     ) -> io::Result<(Instant, HandoffObservation)> {
         let device = self.shared.available_device(end)?;
-        if !device.plant.powered_handoff_supported()? {
-            return Err(invalid("Powered handoff lost real ground support"));
-        }
         let (started, sample) =
             device
                 .plant
@@ -1721,9 +2085,6 @@ impl PoweredHandoffBackend for SimulationHandoffBackend<'_> {
 
     fn activate_receiving_mode(&mut self, next_mode: &str, end: Instant) -> io::Result<u64> {
         let device = self.shared.available_device(end)?;
-        if !device.plant.powered_handoff_supported()? {
-            return Err(invalid("Powered handoff lost real ground support"));
-        }
         device
             .plant
             .select_powered_handoff_mode(next_mode, self.check)
@@ -1741,13 +2102,16 @@ impl PoweredHandoffBackend for SimulationHandoffBackend<'_> {
         let sent = self.previous_sample.as_ref().unwrap_or(&frame);
         let (_, velocities) = sent.joint_feedback();
         let mut device = self.shared.available_device(self.preparation.end)?;
+        if !self.shared.active(self.generation) || device.fenced.is_some() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         let state = self.policy.powered_state(
             &device.plant.powered_handoff_targets()?,
             &velocities[..self.scope.len()],
         )?;
         let sample = Arc::new(frame);
-        device.sample = Some(Arc::clone(&sample));
-        self.body.publish_body(&sample)?;
+        self.shared
+            .publish_handoff_sample(&mut device, self.generation, &sample)?;
         let batch = self
             .body
             .feedback_batch(&sample, |_| true, JointFeedbackSource::Encoder);
@@ -2008,6 +2372,7 @@ mod tests {
 
     #[test]
     fn retired_watermark_covers_skipped_numbers_revoke_and_takeover() {
+        use arc_swap::ArcSwapOption;
         use onboard_hardware_sdk::{Generation, RequestNumber, joint::Goal};
 
         let binding = test_binding();
@@ -2032,7 +2397,10 @@ mod tests {
                 fenced: None,
                 fault: None,
                 stopping: false,
+                gimbal: GimbalState::Released,
             }),
+            latest_sample: ArcSwapOption::empty(),
+            body_publisher: None,
             changed: SampleChange::default(),
             writer: Mutex::new(Some(Writer {
                 generation: 42,
@@ -2049,11 +2417,10 @@ mod tests {
             trace_pending: None,
             entry_policies: BTreeMap::new(),
             revocation: Revocation(Arc::clone(&shared)),
+            gimbal_host: None,
             passive_worker: None,
             binding: Arc::new(binding.clone()),
             feedback_limit_margin_rad: 0.02,
-            body: None,
-            last_body_sample: None,
             cycle: None,
             originals: BTreeMap::new(),
             retired_through: None,
@@ -2267,5 +2634,412 @@ mod tests {
             body.retire_cycle_receipt(req11).unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
+    }
+
+    #[test]
+    fn world_reset_is_refused_while_gimbal_is_acquired_or_active() {
+        let binding = test_binding();
+        let plant = Plant::test_stub(
+            vec!["hip".into(), "knee".into()],
+            vec![[-1.0, 1.0], [-1.0, 1.0]],
+        );
+        let (event_log, _events) = mpsc::sync_channel(2);
+        let shared = Arc::new(Shared {
+            timestep: plant.timestep,
+            observation_period: plant.timestep,
+            observations: Default::default(),
+            device: Mutex::new(Device {
+                plant,
+                sample: None,
+                passive: None,
+                powered_until: None,
+                fenced: Some(Fenced {
+                    generation: 42,
+                    reset: false,
+                }),
+                fault: None,
+                stopping: false,
+                gimbal: GimbalState::Acquired { active: false },
+            }),
+            latest_sample: ArcSwapOption::empty(),
+            body_publisher: None,
+            changed: SampleChange::default(),
+            writer: Mutex::new(None),
+            event_log,
+            capture: None,
+        });
+        let mut body = Body {
+            run_binding: "sim-test".into(),
+            startup_deadline: Instant::now() + Duration::from_secs(5),
+            trace: None,
+            trace_pending: None,
+            entry_policies: BTreeMap::new(),
+            revocation: Revocation(Arc::clone(&shared)),
+            gimbal_host: None,
+            passive_worker: None,
+            binding: Arc::new(binding),
+            feedback_limit_margin_rad: 0.02,
+            cycle: None,
+            originals: BTreeMap::new(),
+            retired_through: None,
+            receipt_capacity: 8,
+            generation: 42,
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut started = false;
+
+        // While gimbal is acquired (idle or active), reset_idle fails closed with WouldBlock before authorization.
+        for gimbal in [
+            GimbalState::Acquired { active: false },
+            GimbalState::Acquired { active: true },
+        ] {
+            shared.device.lock().gimbal = gimbal;
+            let err = body
+                .reset_idle(None, deadline, &mut started, &|_| {
+                    panic!("reset_idle must not authorize while gimbal is acquired")
+                })
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+            assert!(!started);
+
+            let mut progress = ResetProgress {
+                fenced: true,
+                started: false,
+            };
+            let err = body
+                .revocation
+                .reset_cancel(42, deadline, &mut progress, &mut || Ok(deadline))
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+            assert!(!progress.started);
+
+            shared.device.lock().fenced = None;
+            let err = body.verify_fresh_world("sim-test").unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+            shared.device.lock().fenced = Some(Fenced {
+                generation: 42,
+                reset: false,
+            });
+        }
+
+        // Faulting the device must immediately invalidate the lock-free latest_sample fast path.
+        let sample = Arc::new(Sample::test_sample(
+            vec![0.0; 2],
+            vec![0.0; 2],
+            vec![false; 2],
+        ));
+        shared.record_latest(&sample);
+        let bridge = HeadGimbalBridge(Arc::clone(&shared));
+        assert!(bridge.body_attitude_sample().is_some());
+        {
+            let mut device = shared.device.lock();
+            shared.set_fault(&mut device, io::Error::other("simulated advance failure"));
+        }
+        assert!(bridge.body_attitude_sample().is_none());
+    }
+
+    #[test]
+    fn powered_support_cutoff_revokes_body_feedback_and_preserves_first_fault() {
+        let make_shared = |supported: bool, disable_ok: bool| {
+            let plant = Plant::test_stub_with_powered(
+                vec!["hip".into(), "knee".into()],
+                vec![[-1.0, 1.0], [-1.0, 1.0]],
+                supported,
+                disable_ok,
+            );
+            let (event_log, _events) = mpsc::sync_channel(2);
+            Arc::new(Shared {
+                timestep: plant.timestep,
+                observation_period: plant.timestep,
+                observations: Default::default(),
+                device: Mutex::new(Device {
+                    plant,
+                    sample: None,
+                    passive: None,
+                    powered_until: None,
+                    fenced: None,
+                    fault: None,
+                    stopping: false,
+                    gimbal: GimbalState::Released,
+                }),
+                latest_sample: ArcSwapOption::empty(),
+                body_publisher: Some(Mutex::new(BodyPublisher {
+                    feedback: BodyFeedback::new(0.05).unwrap(),
+                    last_sample: None,
+                })),
+                changed: SampleChange::default(),
+                writer: Mutex::new(None),
+                event_log,
+                capture: None,
+            })
+        };
+        let window = Duration::from_secs(5);
+        let seed_published = |shared: &Arc<Shared>| {
+            let sample = Arc::new(Sample::test_sample(
+                vec![0.0; 2],
+                vec![0.0; 2],
+                vec![false; 2],
+            ));
+            shared.record_latest(&sample);
+            let device = shared.device.lock();
+            shared.publish_body(&device, &sample).unwrap();
+            drop(device);
+            shared.device.lock().sample = Some(sample);
+            assert!(
+                shared
+                    .body_publisher
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .feedback
+                    .available(window, window)
+            );
+        };
+
+        // 1) Powered support expiration clears latest_sample, device.sample, and body_publisher.
+        let expired = make_shared(true, true);
+        seed_published(&expired);
+        {
+            let now = Instant::now();
+            let mut device = expired.device.lock();
+            device.powered_until = Some(now - Duration::from_millis(1));
+            device.passive = Some(PassiveClock {
+                stopped_generation: None,
+                next: now + Duration::from_secs(1),
+            });
+            assert_eq!(
+                expired.handle_powered_support_cutoff(
+                    &mut device,
+                    now,
+                    Some(now + Duration::from_secs(1))
+                ),
+                Some(false)
+            );
+            assert!(device.powered_until.is_none());
+            assert!(device.sample.is_none());
+            assert_eq!(
+                device.fault.as_ref().unwrap().kind(),
+                io::ErrorKind::TimedOut
+            );
+        }
+        assert!(expired.latest_sample.load().is_none());
+        assert!(
+            !expired
+                .body_publisher
+                .as_ref()
+                .unwrap()
+                .lock()
+                .feedback
+                .available(window, window)
+        );
+
+        // 2) Powered support loss revokes body_publisher and preserves an earlier fault reason.
+        let lost = make_shared(false, true);
+        seed_published(&lost);
+        {
+            let now = Instant::now();
+            let mut device = lost.device.lock();
+            device.powered_until = Some(now + Duration::from_secs(5));
+            device.passive = Some(PassiveClock {
+                stopped_generation: None,
+                next: now,
+            });
+            assert_eq!(
+                lost.handle_powered_support_cutoff(&mut device, now, Some(now)),
+                Some(false)
+            );
+            assert_eq!(
+                device.fault.as_ref().unwrap().kind(),
+                io::ErrorKind::TimedOut
+            );
+        }
+        assert!(lost.latest_sample.load().is_none());
+        assert!(
+            !lost
+                .body_publisher
+                .as_ref()
+                .unwrap()
+                .lock()
+                .feedback
+                .available(window, window)
+        );
+
+        // 3) Disable failure keeps powered_until armed, revokes body_publisher, and preserves first fault.
+        let disable_failed = make_shared(false, false);
+        seed_published(&disable_failed);
+        {
+            let now = Instant::now();
+            let mut device = disable_failed.device.lock();
+            device.powered_until = Some(now + Duration::from_secs(5));
+            device.passive = Some(PassiveClock {
+                stopped_generation: None,
+                next: now,
+            });
+            device.fault = Some(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "first root cause",
+            ));
+            assert_eq!(
+                disable_failed.handle_powered_support_cutoff(&mut device, now, Some(now)),
+                Some(true)
+            );
+            assert!(device.powered_until.is_some());
+            assert!(device.sample.is_none());
+            let fault = device.fault.as_ref().unwrap();
+            assert_eq!(fault.kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(fault.to_string(), "first root cause");
+        }
+        assert!(disable_failed.latest_sample.load().is_none());
+        assert!(
+            !disable_failed
+                .body_publisher
+                .as_ref()
+                .unwrap()
+                .lock()
+                .feedback
+                .available(window, window)
+        );
+
+        // 4) Non-monotonic / post-clear publish_body must never withdraw newer BodyFeedback or error.
+        let mono = make_shared(true, true);
+        seed_published(&mono);
+        {
+            let device = mono.device.lock();
+            let mut older = Sample::test_sample(vec![0.0; 2], vec![0.0; 2], vec![false; 2]);
+            older.observed = Instant::now() - Duration::from_millis(50);
+            mono.publish_body(&device, &older).unwrap();
+            assert!(
+                mono.body_publisher
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .feedback
+                    .available(window, window),
+                "older timestamp must be ignored rather than withdrawing newer BodyFeedback"
+            );
+            mono.clear_body_feedback();
+            assert!(
+                !mono
+                    .body_publisher
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .feedback
+                    .available(window, window)
+            );
+            // Re-publishing the old timestamp after clear must stay silent without erroring.
+            mono.publish_body(&device, &older).unwrap();
+            // A strictly newer timestamp recovers BodyFeedback cleanly.
+            thread::sleep(Duration::from_millis(2));
+            let newer = Sample::test_sample(vec![0.0; 2], vec![0.0; 2], vec![false; 2]);
+            mono.publish_body(&device, &newer).unwrap();
+            assert!(
+                mono.body_publisher
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .feedback
+                    .available(window, window)
+            );
+        }
+
+        // 5) Revocation::revoke_all disable failure revokes feedback and stops the passive clock
+        //    so subsequent passive ticks cannot repopulate latest_sample or body_publisher.
+        let revoke_fail = make_shared(true, false);
+        seed_published(&revoke_fail);
+        {
+            let mut device = revoke_fail.device.lock();
+            device.passive = Some(PassiveClock {
+                stopped_generation: None,
+                next: Instant::now() + Duration::from_millis(1),
+            });
+        }
+        let passive_shared = Arc::clone(&revoke_fail);
+        let passive_thread = thread::spawn(move || passive_shared.run_passive());
+        {
+            *revoke_fail.writer.lock() = Some(Writer {
+                generation: 7,
+                scope: vec![0],
+                closing: false,
+            });
+            let revocation = Revocation(Arc::clone(&revoke_fail));
+            let err = revocation
+                .revoke_all(Generation(7), Instant::now() + Duration::from_secs(1))
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::Other);
+            let device = revoke_fail.device.lock();
+            assert!(device.passive.is_none());
+            assert!(device.sample.is_none());
+            assert!(device.fault.is_some());
+        }
+        // Wait across multiple passive periods to confirm no tick repopulates feedback.
+        thread::sleep(Duration::from_millis(60));
+        {
+            let mut device = revoke_fail.device.lock();
+            assert!(device.passive.is_none());
+            assert!(device.sample.is_none());
+            device.stopping = true;
+            revoke_fail.changed.notify();
+        }
+        passive_thread.join().unwrap();
+        assert!(revoke_fail.latest_sample.load().is_none());
+        assert!(
+            !revoke_fail
+                .body_publisher
+                .as_ref()
+                .unwrap()
+                .lock()
+                .feedback
+                .available(window, window)
+        );
+
+        // 6) Powered handoff final sample publish must reject when writer is closing, gone, or fenced.
+        let handoff = make_shared(true, true);
+        let handoff_sample = Arc::new(Sample::test_sample(
+            vec![0.0; 2],
+            vec![0.0; 2],
+            vec![false; 2],
+        ));
+        *handoff.writer.lock() = Some(Writer {
+            generation: 9,
+            scope: vec![0],
+            closing: true,
+        });
+        {
+            let mut device = handoff.device.lock();
+            let err = handoff
+                .publish_handoff_sample(&mut device, 9, &handoff_sample)
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            assert!(device.sample.is_none());
+        }
+        assert!(handoff.latest_sample.load().is_none());
+        assert!(
+            !handoff
+                .body_publisher
+                .as_ref()
+                .unwrap()
+                .lock()
+                .feedback
+                .available(window, window)
+        );
+        *handoff.writer.lock() = Some(Writer {
+            generation: 9,
+            scope: vec![0],
+            closing: false,
+        });
+        {
+            let mut device = handoff.device.lock();
+            device.fenced = Some(Fenced {
+                generation: 9,
+                reset: false,
+            });
+            let err = handoff
+                .publish_handoff_sample(&mut device, 9, &handoff_sample)
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            assert!(device.sample.is_none());
+        }
+        assert!(handoff.latest_sample.load().is_none());
     }
 }

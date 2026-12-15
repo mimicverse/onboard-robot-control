@@ -16,6 +16,8 @@ pub use actuation::{
     HandoffWindowRecord, PoweredHandoffBackend, PoweredHandoffPreparation, SmoothstepTrajectory,
     run_powered_handoff,
 };
+#[cfg(feature = "simulation")]
+pub use gimbal::validate_gimbal_service_timing;
 pub use gimbal::{GimbalBody, GimbalDevice};
 mod observation;
 pub use observation::ObservationPermit;
@@ -548,7 +550,7 @@ impl<B: Device> Core<B> {
     }
 }
 
-pub(crate) fn bracket_clock_anchor() -> (Instant, u64) {
+pub fn bracket_clock_anchor() -> (Instant, u64) {
     let mut best = (Instant::now(), monotonic_ns());
     let mut best_span = Duration::MAX;
     for _ in 0..8 {

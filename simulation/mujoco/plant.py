@@ -95,18 +95,28 @@ class Plant:
         if type(delay_steps) is not int or not 0 <= delay_steps <= sim["decimation"]:
             raise ValueError("Actuation delay must be within one Control period")
         self._configure_contacts(spec, scenario["support_geoms"], scenario["self_collision"])
+        head_config = None if head_json is None else json.loads(head_json)
         world = self._world = World(
             spec, body_joints, home, xyz, quat,
             scene.actuator_parameters, scenario["actuator"], delay_steps, head_names,
-            None if head_json is None else json.loads(head_json),
+            head_config,
             body_joint_backlash_rad=sim.get("body_joint_backlash_rad", 0.0),
             support_geoms=scenario["support_geoms"],
         )
         if Fraction(str(world.timestep)) * 1_000_000_000 != self.timestep_ns:
             raise ValueError("The MuJoCo model timestep differs from the frozen physics grid")
-        self.joints = world.joints
-        self._locomotion_scope = list(range(len(body_joints)))
-        self.joint_limits_rad = world.joint_limits_rad
+        body_count = len(body_joints)
+        self.pose_joints = world.joints
+        self.joints = world.joints[:body_count]
+        self.joint_limits_rad = world.joint_limits_rad[:body_count]
+        self.head_joints = world.joints[body_count:]
+        self.head_limits_rad = world.joint_limits_rad[body_count:]
+        self.head_home_rad = (
+            [float(head_config[axis]["home_rad"]) for axis in ("pitch", "yaw", "roll")]
+            if head_config is not None
+            else []
+        )
+        self._locomotion_scope = list(range(body_count))
         self._mode_actuation = (
             self._read_mode_actuation(scenario["mode_actuation"], scenario["support_geoms"])
             if "mode_actuation" in scenario else {}
@@ -115,8 +125,15 @@ class Plant:
         self._receiver_active = False
         self._entry_targets = None
         self._target_transaction = None
-        self._off = np.ones(len(self.joints), dtype=bool)
-        self._target = world.snapshot().joint_positions_rad.copy()
+        initial_positions = world.snapshot().joint_positions_rad
+        self._body_off = np.ones(body_count, dtype=bool)
+        self._body_target = initial_positions[:body_count].copy()
+        self._head_off = np.ones(len(self.head_joints), dtype=bool)
+        self._head_target = (
+            np.asarray(self.head_home_rad, dtype=np.float64)
+            if self.head_joints
+            else np.empty(0, dtype=np.float64)
+        )
         self._reset_poses = {}
 
     def _read_mode_actuation(self, modes, support_geoms):
@@ -185,7 +202,7 @@ class Plant:
     def select_mode(self, mode: str | None) -> None:
         if not self._mode_actuation:
             return
-        if not self._off.all():
+        if not self._body_off.all():
             raise RuntimeError("Mode actuation can change only with torque off")
         if mode is None:
             settings, receiver_gains, targets = None, None, None
@@ -193,7 +210,7 @@ class Plant:
             if mode not in self._mode_actuation:
                 raise ValueError(f"Missing actuation for tracking mode {mode!r}")
             settings, receiver_gains, targets = self._mode_actuation[mode]
-        self._world.select_actuation(settings, self._target)
+        self._world.select_actuation(settings, self._body_target)
         self._receiver_gains = receiver_gains
         self._receiver_active = False
         self._entry_targets = targets
@@ -224,9 +241,9 @@ class Plant:
 
     def hold(self, indices: list[int], positions: list[float]) -> None:
         self._target_transaction = None
-        self._target[indices] = positions
-        self._world.prime(self._target)
-        self._off[indices] = False
+        self._body_target[indices] = positions
+        self._world.prime(self._body_target)
+        self._body_off[indices] = False
 
     def enable_target_trace(self, capacity: int) -> None:
         self._world.enable_target_trace(capacity)
@@ -236,7 +253,7 @@ class Plant:
 
     def set_target(self, indices: list[int], positions: list[float], receiver: bool = False,
                    transaction=None) -> None:
-        if self._off[indices].any():
+        if self._body_off[indices].any():
             raise RuntimeError("A position target requires an enabled actuator")
         cycle = self._world.begin_target_trace(transaction) if transaction is not None else None
         if receiver:
@@ -245,27 +262,56 @@ class Plant:
             if not self._receiver_active:
                 self._world.set_body_gains(*self._receiver_gains)
                 self._receiver_active = True
-        self._target[indices] = positions
+        self._body_target[indices] = positions
         self._target_transaction = transaction
         if cycle is not None:
-            self._world.finish_target_trace(cycle, self._target, receiver or self._receiver_active)
+            self._world.finish_target_trace(cycle, self._body_target, receiver or self._receiver_active)
+
+    def set_head_target(self, positions_rad: list[float]) -> None:
+        if not self.head_joints:
+            raise RuntimeError("Head gimbal axes are not configured in this simulation")
+        if len(positions_rad) != len(self.head_joints):
+            raise ValueError("Head target must supply pitch, yaw, and roll angles")
+        for value, (low, high) in zip(positions_rad, self.head_limits_rad, strict=True):
+            if type(value) not in (int, float) or not math.isfinite(value) or not (low <= value <= high):
+                raise ValueError("Head target exceeds configured head axis limits")
+        was_off = bool(self._head_off.all())
+        self._head_target[:] = positions_rad
+        self._head_off[:] = False
+        if was_off:
+            self._world.reset_head_drive()
+
+    def disable_head(self) -> None:
+        if not self.head_joints:
+            return
+        self._head_target[:] = self.head_home_rad
+        self._head_off[:] = True
+        self._world.reset_head_drive()
+        self._world.disable_torque(self._body_off, self._head_off)
 
     def tick(self, tracking_indices: list[int] | None = None) -> None:
         tracking = tracking_indices == self._locomotion_scope
         if tracking and self._entry_targets is not None:
-            seeded = self._target.copy()
+            seeded = self._body_target.copy()
             seeded[self._locomotion_scope] = self._entry_targets
             self._world.prime(seeded)
             self._entry_targets = None
-        self._world.advance(self._target, self._off, tracking, self._target_transaction)
+        self._world.advance(
+            self._body_target,
+            self._body_off,
+            tracking,
+            self._target_transaction,
+            head_target=self._head_target,
+            head_off=self._head_off,
+        )
 
     def powered_handoff_support(self) -> bool:
         """Confirm live actuator support in the unconstrained current world."""
-        if self._off[self._locomotion_scope].any():
+        if self._body_off[self._locomotion_scope].any():
             return False
         return self._world.has_support_contact()
 
-    def powered_handoff_step(self, target, limits) -> None:
+    def powered_handoff_step(self, target, limits, include_contacts: bool = False):
         """Apply the bounded target derived from the measured handoff frame."""
         if not self.powered_handoff_support():
             raise RuntimeError("Powered handoff lost physical support")
@@ -275,21 +321,27 @@ class Plant:
                 or not np.isfinite(target).all()
                 or not np.all((limits[:, 0] <= target) & (target <= limits[:, 1]))):
             raise ValueError("Invalid powered handoff target")
-        self._world.trace_handoff_step(self._target, target, limits)
-        self._target[scope] = target
+        self._world.trace_handoff_step(self._body_target, target, limits)
+        self._body_target[scope] = target
         self._target_transaction = None
-        self._world.advance(self._target, self._off)
+        self._world.advance(
+            self._body_target,
+            self._body_off,
+            head_target=self._head_target,
+            head_off=self._head_off,
+        )
+        return self.sample_with_encoder(include_contacts)
 
     def powered_handoff_targets(self):
         """Read the still-latched source targets at the physics boundary."""
-        return self._target[self._locomotion_scope].tolist()
+        return self._body_target[self._locomotion_scope].tolist()
 
     def select_powered_handoff_mode(self, mode: str) -> int:
         """Select the qualified next actuation while retaining the actual support target."""
         if not self.powered_handoff_support():
             raise RuntimeError("Powered handoff has no verified support")
         settings, receiver_gains, _ = self._mode_actuation[mode]
-        self._world.select_actuation(settings, self._target, preserve_state=True)
+        self._world.select_actuation(settings, self._body_target, preserve_state=True)
         self._receiver_gains = receiver_gains
         self._receiver_active = False
         # The live queue is qualified during the powered handoff.
@@ -308,29 +360,36 @@ class Plant:
         return pose
 
     def apply_reset_pose(self, pose: np.ndarray | None = None) -> None:
-        if not self._off.all():
+        if not self._body_off.all() or not self._head_off.all():
             raise RuntimeError("The simulation can apply a reset pose only with torque off")
-        self._target[:] = self._world.apply_reset_pose(pose)
+        home = self._world.apply_reset_pose(pose)
+        body_count = len(self.joints)
+        self._body_target[:] = home[:body_count]
+        if self.head_joints:
+            self._head_target[:] = home[body_count:]
 
     def verify_fresh_world(self) -> None:
-        if not self._off.all() or self._world.snapshot().step != 0:
+        if not self._body_off.all() or not self._head_off.all() or self._world.snapshot().step != 0:
             raise RuntimeError("The simulation world has already been used")
         self._world.verify_reset_pose()
 
     def disable(self) -> None:
         self._target_transaction = None
-        self._world.disable_torque(np.ones_like(self._off))
-        self._off[:] = True
+        self._body_off[:] = True
+        self._world.disable_torque(self._body_off, self._head_off)
 
-    def sample(self):
-        snapshot = self._world.snapshot()
+    def torque_enabled(self) -> tuple[bool, bool]:
+        return bool(not self._body_off.all()), bool(not self._head_off.all())
+
+    def _physical_sample(self, snapshot):
+        body_count = len(self.joints)
         return (
             snapshot.sampled_ns,
             snapshot.sampled_at_boottime_ms,
             snapshot.step,
-            snapshot.joint_positions_rad.tolist(),
-            snapshot.joint_velocities_rad_s.tolist(),
-            np.logical_not(self._off).tolist(),
+            snapshot.joint_positions_rad[:body_count].tolist(),
+            snapshot.joint_velocities_rad_s[:body_count].tolist(),
+            np.logical_not(self._body_off).tolist(),
             snapshot.angular_velocity_rad_s.tolist(),
             snapshot.projected_gravity.tolist(),
             snapshot.body_position_m.tolist(),
@@ -339,8 +398,16 @@ class Plant:
             snapshot.root_orientation_wxyz.tolist(),
         )
 
-    def ground_contacts(self):
-        return self._world.ground_contacts()
-
-    def sample_with_encoder(self):
-        return self.sample(), self._world.encoder_feedback()
+    def sample_with_encoder(self, include_contacts: bool = False):
+        snapshot = self._world.snapshot()
+        body_count = len(self.joints)
+        physical = self._physical_sample(snapshot)
+        encoder = self._world.encoder_feedback()
+        electrical = self._world.electrical_telemetry()
+        head = (
+            snapshot.joint_positions_rad[body_count:].tolist(),
+            snapshot.joint_velocities_rad_s[body_count:].tolist(),
+            bool(len(self.head_joints) > 0 and not self._head_off.any()),
+        )
+        contacts = self._world.ground_contacts() if include_contacts else None
+        return physical, encoder, electrical, snapshot.joint_positions_rad.tolist(), head, contacts

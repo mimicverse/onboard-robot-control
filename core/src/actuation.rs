@@ -716,52 +716,27 @@ pub fn run_powered_handoff<B: PoweredHandoffBackend>(
                 } => {
                     *ramp_step = ramp_step.saturating_add(1);
                     let weight = trajectory.weight(*ramp_step);
-                    let hold_steady =
-                        *ramp_step > trajectory.steps() && all_stopped && all_in_position;
-                    if !hold_steady {
-                        for (index, &[low, high]) in limits.iter().enumerate() {
-                            let nominal = trajectory.nominal_target(index, weight);
-                            let desired = trajectory.desired_position(index, weight);
-                            let axis_stopped = obs.velocities_rad_per_s[index].abs() <= speed_limit
-                                && obs
-                                    .secondary_velocities_rad_per_s
-                                    .as_ref()
-                                    .is_none_or(|sec| sec[index].abs() <= speed_limit);
-                            if axis_stopped {
-                                let measured = obs
-                                    .secondary_positions_rad
-                                    .as_ref()
-                                    .map_or(obs.positions_rad[index], |sec| {
-                                        0.5 * (obs.positions_rad[index] + sec[index])
-                                    });
-                                let err = desired - measured;
-                                let next_bias =
-                                    (bias[index] + HANDOFF_INTEGRAL_RATE_PER_S * err * dt).clamp(
-                                        -HANDOFF_MAX_INTEGRAL_BIAS_RAD,
-                                        HANDOFF_MAX_INTEGRAL_BIAS_RAD,
-                                    );
-                                let clamped = (nominal + next_bias).clamp(low, high);
-                                bias[index] = clamped - nominal;
-                            }
-                            let raw = (nominal + bias[index]).clamp(low, high);
-                            let prev = target[index];
-                            target[index] = raw
-                                .clamp(prev - max_step_delta, prev + max_step_delta)
-                                .clamp(low, high);
-                        }
-                    }
-                    if let Some(remaining) = due
-                        .min(preparation.end)
-                        .checked_duration_since(Instant::now())
-                    {
-                        std::thread::sleep(remaining);
-                    }
-                    authorize()?;
-                    mark_mutated();
-                    let (started, next_obs) =
-                        backend.command_step(&target, &limits, preparation.end)?;
-                    due = started + step_period;
-                    next_obs
+                    let should_trim =
+                        !(*ramp_step > trajectory.steps() && all_stopped && all_in_position);
+                    trim_handoff_target(
+                        &obs,
+                        trajectory,
+                        weight,
+                        should_trim,
+                        bias,
+                        &mut target,
+                        &limits,
+                        (speed_limit, dt, max_step_delta),
+                    );
+                    step_handoff_command(
+                        backend,
+                        &target,
+                        &limits,
+                        &mut due,
+                        (step_period, preparation.end),
+                        authorize,
+                        mark_mutated,
+                    )?
                 }
                 UnifiedPhase::ReceiverConfirm {
                     trajectory,
@@ -772,50 +747,25 @@ pub fn run_powered_handoff<B: PoweredHandoffBackend>(
                     // Once inside entry tolerance & stopped, hold the exact target constant
                     // through pipeline delay and confirmation window. If switching to receiving
                     // gains caused sag outside tolerance, smoothly re-trim under slew limits.
-                    if held_since.is_none() {
-                        for (index, &[low, high]) in limits.iter().enumerate() {
-                            let nominal = trajectory.nominal_target(index, 1.0);
-                            let desired = trajectory.desired_position(index, 1.0);
-                            let axis_stopped = obs.velocities_rad_per_s[index].abs() <= speed_limit
-                                && obs
-                                    .secondary_velocities_rad_per_s
-                                    .as_ref()
-                                    .is_none_or(|sec| sec[index].abs() <= speed_limit);
-                            if axis_stopped {
-                                let measured = obs
-                                    .secondary_positions_rad
-                                    .as_ref()
-                                    .map_or(obs.positions_rad[index], |sec| {
-                                        0.5 * (obs.positions_rad[index] + sec[index])
-                                    });
-                                let err = desired - measured;
-                                let next_bias =
-                                    (bias[index] + HANDOFF_INTEGRAL_RATE_PER_S * err * dt).clamp(
-                                        -HANDOFF_MAX_INTEGRAL_BIAS_RAD,
-                                        HANDOFF_MAX_INTEGRAL_BIAS_RAD,
-                                    );
-                                let clamped = (nominal + next_bias).clamp(low, high);
-                                bias[index] = clamped - nominal;
-                            }
-                            let raw = (nominal + bias[index]).clamp(low, high);
-                            let prev = target[index];
-                            target[index] = raw
-                                .clamp(prev - max_step_delta, prev + max_step_delta)
-                                .clamp(low, high);
-                        }
-                    }
-                    if let Some(remaining) = due
-                        .min(preparation.end)
-                        .checked_duration_since(Instant::now())
-                    {
-                        std::thread::sleep(remaining);
-                    }
-                    authorize()?;
-                    mark_mutated();
-                    let (started, next_obs) =
-                        backend.command_step(&target, &limits, preparation.end)?;
-                    due = started + step_period;
-                    next_obs
+                    trim_handoff_target(
+                        &obs,
+                        trajectory,
+                        1.0,
+                        held_since.is_none(),
+                        bias,
+                        &mut target,
+                        &limits,
+                        (speed_limit, dt, max_step_delta),
+                    );
+                    step_handoff_command(
+                        backend,
+                        &target,
+                        &limits,
+                        &mut due,
+                        (step_period, preparation.end),
+                        authorize,
+                        mark_mutated,
+                    )?
                 }
             };
             obs = step_obs;
@@ -845,6 +795,70 @@ pub fn run_powered_handoff<B: PoweredHandoffBackend>(
     commit(batch, state, &mut |valid_through| {
         backend.retag_writer(valid_through)
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn trim_handoff_target(
+    obs: &HandoffObservation,
+    trajectory: &SmoothstepTrajectory,
+    weight: f64,
+    should_trim: bool,
+    bias: &mut [f64],
+    target: &mut [f64],
+    limits: &[[f64; 2]],
+    (speed_limit, dt, max_step_delta): (f64, f64, f64),
+) {
+    if !should_trim {
+        return;
+    }
+    for (index, &[low, high]) in limits.iter().enumerate() {
+        let nominal = trajectory.nominal_target(index, weight);
+        let desired = trajectory.desired_position(index, weight);
+        let axis_stopped = obs.velocities_rad_per_s[index].abs() <= speed_limit
+            && obs
+                .secondary_velocities_rad_per_s
+                .as_ref()
+                .is_none_or(|sec| sec[index].abs() <= speed_limit);
+        if axis_stopped {
+            let measured = obs
+                .secondary_positions_rad
+                .as_ref()
+                .map_or(obs.positions_rad[index], |sec| {
+                    0.5 * (obs.positions_rad[index] + sec[index])
+                });
+            let err = desired - measured;
+            let next_bias = (bias[index] + HANDOFF_INTEGRAL_RATE_PER_S * err * dt).clamp(
+                -HANDOFF_MAX_INTEGRAL_BIAS_RAD,
+                HANDOFF_MAX_INTEGRAL_BIAS_RAD,
+            );
+            let clamped = (nominal + next_bias).clamp(low, high);
+            bias[index] = clamped - nominal;
+        }
+        let raw = (nominal + bias[index]).clamp(low, high);
+        let prev = target[index];
+        target[index] = raw
+            .clamp(prev - max_step_delta, prev + max_step_delta)
+            .clamp(low, high);
+    }
+}
+
+fn step_handoff_command(
+    backend: &mut dyn PoweredHandoffBackend,
+    target: &[f64],
+    limits: &[[f64; 2]],
+    due: &mut Instant,
+    (step_period, end): (Duration, Instant),
+    authorize: &dyn Fn() -> io::Result<()>,
+    mark_mutated: &dyn Fn(),
+) -> io::Result<HandoffObservation> {
+    if let Some(remaining) = (*due).min(end).checked_duration_since(Instant::now()) {
+        std::thread::sleep(remaining);
+    }
+    authorize()?;
+    mark_mutated();
+    let (started, next_obs) = backend.command_step(target, limits, end)?;
+    *due = started + step_period;
+    Ok(next_obs)
 }
 
 pub(crate) struct ActuationSlot<B: Device>(Option<Box<dyn BodyActuation<B>>>);
