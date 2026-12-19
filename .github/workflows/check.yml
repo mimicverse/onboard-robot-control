@@ -12,6 +12,15 @@ on:
         description: Onboard release tag supplying onboard-hardware-sdk
         required: false
         type: string
+      sdk_crate_sha256:
+        description: Optional pinned 64-hex SHA-256 expected for onboard-hardware-sdk-*.crate
+        required: false
+        type: string
+      require_six_model_bench:
+        description: Fail closed if pinned ORT library or any of the 6 frozen ONNX policies is missing (release gate)
+        required: false
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -20,7 +29,7 @@ concurrency:
 jobs:
   verify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -34,33 +43,69 @@ jobs:
             printf '%s\n' "$DISCLOSURE_RULES_JSON" > "$rules_file"
             printf 'DISCLOSURE_RULES_FILE=%s\n' "$rules_file" >> "$GITHUB_ENV"
           fi
-      - name: Fetch the locked Hardware Interface SDK
+      - name: Fetch, verify, and unpack locked public Hardware Interface SDK crate
         env:
           GH_TOKEN: ${{ github.token }}
-          ONBOARD_SDK_RELEASE_TAG: ${{ inputs.sdk_release_tag || vars.ONBOARD_SDK_RELEASE_TAG || 'v0.5.0' }}
+          ONBOARD_SDK_RELEASE_TAG: ${{ inputs.sdk_release_tag || vars.ONBOARD_SDK_RELEASE_TAG || 'v0.6.0' }}
+          ONBOARD_SDK_SHA256: ${{ inputs.sdk_crate_sha256 || vars.ONBOARD_SDK_SHA256 || '' }}
         run: |
+          set -euo pipefail
           sdk_dir=$(mktemp -d "$RUNNER_TEMP/onboard-sdks.XXXXXX")
           gh release download --repo mimicverse/onboard --dir "$sdk_dir" \
-            --pattern 'onboard-hardware-sdk-*.crate' -- "$ONBOARD_SDK_RELEASE_TAG"
-          (cd "$sdk_dir" && sha256sum onboard-*.crate | sort) > "$RUNNER_TEMP/consumed-sdk-sha256.txt"
+            --pattern 'onboard-hardware-sdk-*.crate' --pattern 'SHA256SUMS' -- "$ONBOARD_SDK_RELEASE_TAG"
+          crates=("$sdk_dir"/onboard-hardware-sdk-*.crate)
+          if [[ ${#crates[@]} -ne 1 || ! -f "${crates[0]}" ]]; then
+            echo "ERROR: expected exactly one onboard-hardware-sdk-*.crate in release $ONBOARD_SDK_RELEASE_TAG" >&2
+            exit 1
+          fi
+          crate_name=$(basename "${crates[0]}")
+          if [[ ! -s "$sdk_dir/SHA256SUMS" ]]; then
+            echo "ERROR: release $ONBOARD_SDK_RELEASE_TAG is missing non-empty SHA256SUMS" >&2
+            exit 1
+          fi
+          (
+            cd "$sdk_dir"
+            grep -E "^[0-9a-f]{64}  ${crate_name}\$" SHA256SUMS > verified.sha256
+            if [[ ! -s verified.sha256 ]]; then
+              echo "ERROR: SHA256SUMS has no entry for ${crate_name}" >&2
+              exit 1
+            fi
+            sha256sum -c --strict verified.sha256
+          )
+          actual_sha=$(sha256sum "${crates[0]}" | awk '{print $1}')
+          if [[ -n "$ONBOARD_SDK_SHA256" ]]; then
+            if [[ ! "$ONBOARD_SDK_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "ERROR: ONBOARD_SDK_SHA256 must be 64 lowercase hex characters" >&2
+              exit 1
+            fi
+            if [[ "$actual_sha" != "$ONBOARD_SDK_SHA256" ]]; then
+              echo "ERROR: ${crate_name} SHA-256 mismatch: expected ${ONBOARD_SDK_SHA256}, got ${actual_sha}" >&2
+              exit 1
+            fi
+          fi
+          printf '%s  %s\n' "$actual_sha" "$crate_name" > "$RUNNER_TEMP/consumed-sdk-sha256.txt"
           cat "$RUNNER_TEMP/consumed-sdk-sha256.txt"
-          printf 'ONBOARD_SDK_DIR=%s\n' "$sdk_dir" >> "$GITHUB_ENV"
+          hwi_src="target/inputs/onboard-hardware-sdk"
+          rm -rf "$hwi_src"
+          mkdir -p "$hwi_src"
+          tar -xzf "${crates[0]}" --strip-components=1 -C "$hwi_src"
+          printf 'HWI_SDK_PATH=%s\n' "$hwi_src" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: consumed-sdk-sha256
           path: ${{ runner.temp }}/consumed-sdk-sha256.txt
           if-no-files-found: error
-      - name: Install CPython 3.12 development headers and MuJoCo test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends python3.12-dev python3-pip
-          python3.12 -m pip install --break-system-packages --only-binary=:all: --require-hashes \
-            -r simulation/mujoco/requirements-linux-x86_64-cp312.txt
-      - name: Verify Robot Control workspace, simulation control, and packaged crates
+      - name: Verify pure v0.6.0 Robot Control workspace (zero simulation, zero serde in minimal SDK profile)
         env:
-          SIM_PYTHON: /usr/bin/python3.12
-          PYO3_PYTHON: /usr/bin/python3.12
+          ONBOARD_REQUIRE_SIX_MODEL_BENCH: ${{ inputs.require_six_model_bench && '1' || vars.ONBOARD_REQUIRE_SIX_MODEL_BENCH || '' }}
+          ONBOARD_TEST_ORT_LIB: ${{ vars.ONBOARD_TEST_ORT_LIB || '' }}
+          ONBOARD_TEST_POLICIES_DIR: ${{ vars.ONBOARD_TEST_POLICIES_DIR || '' }}
         run: |
-          PYTHON=/usr/bin/python3.12 ci/prepare.sh >/dev/null
-          cargo fetch --manifest-path simulation/control/Cargo.toml --locked
-          ci/check.sh --with-simulation
+          mkdir -p .cargo
+          cat > .cargo/config.toml <<EOF
+          [patch.crates-io]
+          onboard-hardware-sdk = { path = "${HWI_SDK_PATH}" }
+          EOF
+          cargo fetch --locked
+          ci/check.sh
+          cargo package -p onboard-robot-control-sdk -p onboard-robot-control-policy --locked --offline --no-verify
