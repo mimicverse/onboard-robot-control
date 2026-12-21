@@ -1,286 +1,175 @@
 // SPDX-FileCopyrightText: 2026 mimicverse.ai
 // SPDX-License-Identifier: GPL-3.0-only
 
-use super::protocol::{BodyVelocity, DeviceTransaction, JointPosition, JointWaypoint};
-use std::{
-    io,
-    time::{Duration, Instant},
-};
+//! Zero-allocation policy observation, state, inference mailbox tag, and step-control types.
 
-/// The scheduler supplies one immutable, qualified batch and the original deadline.
+use crate::skill::SkillInput;
+#[cfg(feature = "json-rpc")]
+use serde::{Deserialize, Serialize};
+use std::{fmt, io, num::NonZeroU32, time::Duration};
+
+/// Compact zero-allocation error classification for 50 Hz RT policy stepping paths
+/// (`PolicyState::advance`, entry-gate qualification, tracking guards, and completion settling).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PolicyStepError {
+    MissingObservation = 1,
+    SnapshotWidthMismatch = 2,
+    JointCountMismatch = 3,
+    JointLayoutMismatch = 4,
+    InvalidGravity = 5,
+    InvalidAngularVelocity = 6,
+    EntryPoseOutsideWindow = 7,
+    TrackingAngularVelocityExceeded = 8,
+    TrackingOutsideWindow = 9,
+    SequenceOutOfOrder = 10,
+    MissingPreviousAction = 11,
+    FeedbackOutOfSequence = 12,
+    GridDidNotAdvance = 13,
+    EndpointHoldOrientationFault = 14,
+    EndpointSettlingTimeout = 15,
+    InvalidCommandInput = 16,
+}
+
+impl PolicyStepError {
+    /// Returns a static diagnostic message with zero heap allocations.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MissingObservation => "required policy observation or feedback sample is missing",
+            Self::SnapshotWidthMismatch => "policy observation snapshot buffer width mismatch",
+            Self::JointCountMismatch => "joint feedback count differs from bound policy layout",
+            Self::JointLayoutMismatch => "joint feedback differs from bound HAL assembly layout",
+            Self::InvalidGravity => "projected gravity vector must be finite and non-zero",
+            Self::InvalidAngularVelocity => "body angular velocity must be finite",
+            Self::EntryPoseOutsideWindow => {
+                "program entry pose or orientation is outside the qualified window"
+            }
+            Self::TrackingAngularVelocityExceeded => {
+                "program body angular velocity exceeded tracking limit"
+            }
+            Self::TrackingOutsideWindow => "program body feedback is outside the qualified window",
+            Self::SequenceOutOfOrder => "policy observation sequence is out of order",
+            Self::MissingPreviousAction => "missing or mismatched previous policy action slice",
+            Self::FeedbackOutOfSequence => "program feedback timestamp is out of sequence",
+            Self::GridDidNotAdvance => "program feedback did not advance the motion grid",
+            Self::EndpointHoldOrientationFault => {
+                "endpoint hold orientation guard stopped the action"
+            }
+            Self::EndpointSettlingTimeout => "program did not settle at its endpoint",
+            Self::InvalidCommandInput => "skill input channel missing or out of bounds",
+        }
+    }
+
+    /// Converts this zero-allocation RT error into an owned [`io::Error`] strictly off-RT.
+    pub fn into_io_error(self) -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidData, self.as_str())
+    }
+}
+
+impl fmt::Display for PolicyStepError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::error::Error for PolicyStepError {}
+
+/// Single-flight inference mailbox tag separating generations, slots, and deadlines.
+///
+/// Any inference result whose tag does not match the active RT execution tag or whose
+/// deadline has passed is permanently discarded and never applied or written into history.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "json-rpc", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "json-rpc", serde(deny_unknown_fields))]
+pub struct InferenceTag {
+    pub generation: u64,
+    pub policy_idx: u32,
+    pub slot: u64,
+    pub submit_deadline_ns: u64,
+}
+
+/// One qualified joint sample on the unified `CLOCK_MONOTONIC` nanosecond domain.
+#[derive(Clone, Copy, Debug)]
 pub struct Sample<'a> {
     pub joint: &'a str,
     pub position_rad: f64,
     pub velocity_rad_per_s: Option<f64>,
-    pub first_observed: Instant,
-    pub last_observed: Instant,
+    pub first_observed_ns: u64,
+    pub last_observed_ns: u64,
 }
 
-/// Read-only view of the qualified device batch, in assembly order.
+/// Read-only view of a qualified body joint batch in assembly order.
 pub trait JointFeedback {
     fn sample(&self, index: usize) -> Option<Sample<'_>>;
     fn joint_count(&self) -> usize;
 }
 
-/// One confirmed slot in the bounded prefix of the current activation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AdoptedSlot {
-    pub sequence: u64,
-    pub transaction: DeviceTransaction,
-}
-
-/// Reference available to the policy associated with this activation.
+/// Hardware- and skill-agnostic reference supplied to a policy on each 50 Hz cycle.
 #[derive(Clone, Copy)]
 pub enum PolicyReference<'a> {
-    Positions(&'a [JointPosition]),
-    Playback {
-        /// Waypoints retimed to the mode's admitted limits and in feedback order.
-        waypoints: &'a [JointWaypoint],
-        elapsed: Duration,
-    },
-    Walk(BodyVelocity),
-    /// The selected slot of an admitted finite velocity plan.
-    WalkPlan {
-        velocity: BodyVelocity,
-        /// Original plan slots remaining, including the selected slot.
-        remaining_slots: u32,
-        /// Consecutive zero-velocity slots after the last moving segment.
-        /// An entirely stationary plan has no terminal segment.
-        terminal_zero_slots: u32,
-    },
-    /// Elapsed time at the original grid slot, relative to plan publication.
-    Transition {
-        elapsed: Duration,
-    },
+    SkillInput(&'a SkillInput),
+    TimedPolicy { elapsed: Duration },
 }
 
-/// The complete control grid required by a loaded posture transition.
+/// Complete control grid required by a loaded finite timed policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TransitionSchedule {
+pub struct TimedPolicySchedule {
     pub period: Duration,
-    pub slots: std::num::NonZeroU32,
+    pub slots: NonZeroU32,
 }
 
-/// Calibrated inertial data in the body frame. The interval covers both
-/// measurements and their clock uncertainty in the Core's monotonic clock.
-#[derive(Clone, Copy, Debug)]
+/// Calibrated inertial data in the body frame on unified `CLOCK_MONOTONIC` nanoseconds.
+#[derive(Clone, Copy, Debug, Default)]
 pub struct BodyObservation {
     pub angular_velocity_rad_per_s: [f64; 3],
-    /// Unit gravity vector projected into the body frame by the bound sampler.
     pub projected_gravity: [f64; 3],
-    /// Optional unit body orientation quaternion `[w, x, y, z]` from the bound sampler.
     pub orientation_wxyz: Option<[f64; 4]>,
-    pub first_observed: Instant,
-    pub last_observed: Instant,
+    pub first_observed_ns: u64,
+    pub last_observed_ns: u64,
 }
 
-/// The Core supplies the latest observation once in sequence. The prefix ends
-/// before this slot, the first slot whose selection can still change.
+/// Per-cycle immutable policy observation view.
 #[derive(Clone, Copy)]
 pub struct PolicyObservation<'a> {
     pub sequence: u64,
     pub reference: PolicyReference<'a>,
     pub feedback: &'a dyn JointFeedback,
     pub body: Option<BodyObservation>,
-    pub adopted: &'a [AdoptedSlot],
-    /// The selected policy row for the last confirmed slot, in policy order.
-    /// An activation starts without an action. Core-generated holds clear it.
     pub previous_action: Option<&'a [f64]>,
-    /// Device targets from the last confirmed slot, in feedback order.
     pub previous_targets_rad: &'a [f64],
-    pub cutoff: Instant,
-    pub deadline: Instant,
+    pub cutoff_ns: u64,
+    pub deadline_ns: u64,
 }
 
-/// Scope of an output relative to the applied command prefix.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PrefixRequirement {
-    /// The assembled policy qualifies this output across all possible prefixes.
-    Any,
-    /// The exact transaction must be the last confirmed adoption. The Core
-    /// also checks any physical condition configured for this mode.
-    PreviousAdoption(DeviceTransaction),
-    /// The mode's bound physical condition must cover the device adoption
-    /// deadline. The condition may have been reached under any prior command.
-    ObservedState,
-}
-
-/// Only the ordered observation worker can advance state. Each evaluation
-/// receives a separate read-only copy of the state it prepared for that slot.
+/// Stateful per-execution policy history builder (pre-allocated once off-RT, zero-alloc in `advance`).
 pub trait PolicyState: Send {
     fn advance(
         &mut self,
         observation: PolicyObservation<'_>,
         snapshot: &mut [f64],
-    ) -> io::Result<MotionStage>;
+    ) -> Result<MotionStage, PolicyStepError>;
+
+    /// Binds an optional pre-resolved `source_policy_idx` for a source-bound receiver handoff
+    /// start. Zero heap allocations on the 50 Hz RT thread.
+    fn set_handoff_source_rt(&mut self, _source_policy_idx: Option<usize>) {}
 }
 
-/// The calculation to run with this observation.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// Stage reported by `PolicyState::advance`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum MotionStage {
     #[default]
     Actor,
-    HomeRamp {
-        weight: f64,
-    },
     HoldingEndpoint,
-    ReceiverBlend {
-        weight: f64,
-    },
-    ReceiverSupport,
 }
 
-pub struct PolicySnapshot<'a> {
-    pub observation: PolicyObservation<'a>,
-    pub state: &'a [f64],
-    pub stage: MotionStage,
-}
-
-/// The actuator settings that accompany the selected position command.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ActuationPhase {
+pub enum ProgramProgress {
     #[default]
-    Primary,
-    Receiver,
-}
-
-/// Feedback-driven transition status, committed only by the original receipt.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum TransitionProgress {
-    #[default]
-    Scheduled,
     InProgress,
     Complete,
 }
 
-/// The admission and execution instructions for a single candidate.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StepControl {
-    pub prefix: Option<PrefixRequirement>,
-    pub actuation: ActuationPhase,
-    pub transition: TransitionProgress,
-    /// The selected slot prepares the home pose before applying walk input.
-    pub preparing_walk: bool,
-}
-
-/// Each offset is relative to the snapshot's observation sequence. A step is
-/// absent until the evaluator fills its positions and declares its prefix scope.
-pub struct FragmentOutput<'a> {
-    axes: usize,
-    action_width: usize,
-    positions: &'a mut [f64],
-    actions: &'a mut [f64],
-    control: &'a mut [StepControl],
-}
-
-/// Fill the device target and the raw policy output for the same candidate.
-pub struct FragmentStep<'a> {
-    pub positions_rad: &'a mut [f64],
-    /// Empty for modes that do not consume policy action history.
-    pub raw_action: &'a mut [f64],
-    pub control: &'a mut StepControl,
-}
-
-impl<'a> FragmentOutput<'a> {
-    pub fn new(
-        axes: usize,
-        positions: &'a mut [f64],
-        action_width: usize,
-        actions: &'a mut [f64],
-        control: &'a mut [StepControl],
-    ) -> Self {
-        Self {
-            axes,
-            action_width,
-            positions,
-            actions,
-            control,
-        }
-    }
-
-    pub fn step(&mut self, offset: usize) -> Option<FragmentStep<'_>> {
-        let position = offset.checked_mul(self.axes)?;
-        let action = offset.checked_mul(self.action_width)?;
-        Some(FragmentStep {
-            positions_rad: self
-                .positions
-                .get_mut(position..position.checked_add(self.axes)?)?,
-            raw_action: self
-                .actions
-                .get_mut(action..action.checked_add(self.action_width)?)?,
-            control: self.control.get_mut(offset)?,
-        })
-    }
-}
-
-/// Destination, nominal holding command, and effective joint limits of a qualified policy entry.
-#[derive(Clone, Debug)]
-pub struct PoweredEntryAxis {
-    pub joint: String,
-    /// Target measured joint posture at the receiving mode's entry.
-    pub position_rad: f64,
-    /// Calibrated nominal holding command at the receiving mode's entry posture.
-    pub hold_target_rad: f64,
-    pub limits_rad: [f64; 2],
-    pub tolerance_rad: f64,
-}
-
-/// Evaluations may complete out of order. All mutable algorithm history lives
-/// in PolicyState and reaches this port only through immutable snapshots.
-pub trait ControlPolicy: Send + Sync {
-    /// Return the entry used by this policy after all joint ranges are bound.
-    fn powered_entry(&self) -> Option<Vec<PoweredEntryAxis>> {
-        None
-    }
-
-    /// Return the schedule derived from the model and its bound reference.
-    fn transition_schedule(&self) -> Option<TransitionSchedule> {
-        None
-    }
-
-    /// Qualify fresh inertial and joint evidence before opening or enabling a motion mode.
-    fn qualify_entry(
-        &self,
-        _feedback: &dyn JointFeedback,
-        _body: BodyObservation,
-    ) -> io::Result<()> {
-        Ok(())
-    }
-
-    /// A feedback-qualified transition uses an open manual slot grid.
-    fn feedback_transition(&self) -> bool {
-        false
-    }
-
-    /// The selected policy needs an open manual grid for preparation or completion.
-    fn requires_manual_grid(&self) -> bool {
-        self.feedback_transition()
-    }
-
-    /// Called before publishing the run binding. Joint names are in body order.
-    fn validate_layout(
-        &self,
-        _joints: &[&str],
-        _snapshot_words: usize,
-        _action_words: usize,
-    ) -> io::Result<()> {
-        Ok(())
-    }
-
-    /// Digest of the model bytes loaded by an artifact-backed policy.
-    fn model_sha256(&self) -> Option<&str> {
-        None
-    }
-
-    /// Number of terminal slots bound to a qualified receiving posture.
-    /// A continuous session extends this terminal control while it waits.
-    fn support_tail_slots(&self) -> Option<std::num::NonZeroU32> {
-        None
-    }
-
-    fn evaluate(
-        &self,
-        snapshot: PolicySnapshot<'_>,
-        output: &mut FragmentOutput<'_>,
-    ) -> io::Result<()>;
+    pub progress: ProgramProgress,
 }

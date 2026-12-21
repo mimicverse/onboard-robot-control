@@ -3,7 +3,7 @@
 
 [package]
 name = "onboard-robot-control-core"
-description = "Robot Control reference service for a qualified hardware binding"
+description = "Pure 50 Hz hard real-time safety and policy microkernel (robot-core)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,16 +11,25 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-simulation = []
+default = []
+test-support = []
+
+[[bin]]
+name = "robot-core"
+path = "src/bin/robot-core.rs"
 
 [dependencies]
-libc = "0.2"
-onboard-robot-control-sdk = { path = "../sdk", version = "=0.3.0" }
+libc.workspace = true
 onboard-hardware-sdk.workspace = true
-rusqlite = { version = "0.38", features = ["bundled"] }
-rustix = { workspace = true, features = ["net"] }
-serde.workspace = true
+onboard-robot-control-policy = { path = "../policy", version = "=0.6.0" }
+onboard-robot-control-sdk = { path = "../sdk", version = "=0.6.0" }
+rustix = { workspace = true, features = ["event", "net", "process"] }
 serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+onboard-robot-control-core = { path = ".", features = ["test-support"] }
+onboard-robot-control-policy = { path = "../policy", features = ["test-support"] }
 
 [lints]
 workspace = true

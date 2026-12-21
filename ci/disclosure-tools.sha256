@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2026 mimicverse.ai
+# SPDX-License-Identifier: GPL-3.0-only
+# Canonical public authority for cross-repository disclosure & hygiene tooling (M-L2-04).
+aac6c95ce3c720c9e5cf1789b931d9ca1625ed03b3f7a515124d83226fc384b5  ci/check_disclosure.py
+a2732cf5179bf95c7d83d972190dc1123cb46346903a50f3c8c582553d148872  ci/disclosure_schemas.py
+16ef0b5df8257cd2deaa374b67ceef6c2747763e510eab1e025ab8e0cb94317e  ci/check_code_hygiene.py

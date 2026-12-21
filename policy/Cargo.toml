@@ -1,0 +1,40 @@
+# SPDX-FileCopyrightText: 2026 mimicverse.ai
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "onboard-robot-control-policy"
+description = "Declarative ONNX skill policies (PolicyIoContract), opt-in fall-protection safety reflex (SafetyReflexIoContract), and preloaded warmed ORT worker for robot-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+test-support = []
+
+[dependencies]
+libc.workspace = true
+libloading = "=0.9.1"
+onboard-hardware-sdk.workspace = true
+onboard-robot-control-sdk = { path = "../sdk", version = "=0.6.0" }
+ort = { version = "=2.0.0-rc.13", default-features = false, features = ["alternative-backend", "api-26", "std"] }
+prost = "=0.14.6"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "=0.10.9"
+
+[dev-dependencies]
+onboard-robot-control-policy = { path = ".", features = ["test-support"] }
+
+[[test]]
+name = "joint_permutation"
+required-features = ["test-support"]
+
+[[test]]
+name = "six_model_benchmark"
+required-features = ["test-support"]
+
+[lints]
+workspace = true

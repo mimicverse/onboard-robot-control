@@ -3,17 +3,23 @@
 
 [package]
 name = "onboard-robot-control-sdk"
-description = "Local client and policy contracts for Onboard Robot Control"
+description = "Pure v0.6.0 control.sock wire contracts, CAS ownership anchors, and policy evaluation traits for robot-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["json-rpc"]
+config-schema = ["dep:serde", "dep:serde_json", "dep:sha2", "onboard-hardware-sdk/serde"]
+json-rpc = ["config-schema"]
+
 [dependencies]
-rustix = { workspace = true, features = ["time"] }
-serde.workspace = true
-serde_json.workspace = true
+onboard-hardware-sdk.workspace = true
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
 
 [lints]
 workspace = true
